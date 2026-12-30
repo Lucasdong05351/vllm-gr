@@ -93,6 +93,44 @@ def test_v2_input_prefill_hit_and_decode_ids() -> None:
     assert states == {"hit": RequestState(257, 258, (3, 1, 5, 6))}
 
 
+@pytest.mark.parametrize("total", [127, 128, 129, 1024, 8192])  # type: ignore[misc]
+@pytest.mark.parametrize("native_buffer", [False, True])  # type: ignore[misc]
+def test_single_cold_prefill_vectors(total: int, native_buffer: bool) -> None:
+    pages = list(range(129, 0, -2))
+    prompt = list(range(7, total + 7))
+    request = new_request("fresh", prompt.copy(), 0, pages)
+    if native_buffer:
+        request.prefill_token_ids = array("i", prompt)
+    output = frame(new=[request], counts={"fresh": total})
+    states, batch = prepare_input_batch({}, output, {}, block_size=128, num_blocks=130)
+    request.prefill_token_ids[0] = -1
+    assert states == {"fresh": RequestState(total, total, tuple(pages))}
+    assert batch.block_tables == (tuple(pages[: (total + 127) // 128]),)
+    assert batch.query_start_loc == (0, total)
+    assert batch.seq_lens == (total,)
+    assert batch.logits_indices == (total - 1,)
+    slots = [pages[pos // 128] * 128 + pos % 128 for pos in range(total)]
+    for actual, expected, dtype in (
+        (batch.token_ids, prompt, np.int64),
+        (batch.positions, list(range(total)), np.int64),
+        (batch.slot_mapping, slots, np.int32),
+    ):
+        if total < 128:
+            assert isinstance(actual, tuple)
+        else:
+            assert isinstance(actual, np.ndarray)
+            assert actual.dtype == dtype and actual.flags.c_contiguous
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_single_cold_prefill_does_not_truncate_large_slot_ids() -> None:
+    page = (1 << 31) // 128
+    request = new_request("fresh", list(range(128)), 0, [page])
+    output = frame(new=[request], counts={"fresh": 128})
+    _, batch = prepare_input_batch({}, output, {}, block_size=128, num_blocks=page + 1)
+    assert batch.slot_mapping == tuple(range(1 << 31, (1 << 31) + 128))
+
+
 @pytest.mark.parametrize("total", [8191, 8192, 8193])  # type: ignore[misc]
 def test_long_prefill_vectors_match_logical_tokens_and_physical_slots(total: int) -> None:
     # The native TokenBuffer exposes an int32 buffer. Exercise plain lists too.

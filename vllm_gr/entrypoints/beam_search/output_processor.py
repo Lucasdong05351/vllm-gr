@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, NoReturn, cast
+from typing import Any, Literal, NoReturn, cast
 
 from vllm.inputs import tokens_input
 
@@ -237,28 +237,51 @@ class BeamSearchOutputProcessor:
                     self.tokenizer, prepared_prompts[item.item_index]
                 )
                 lora_request = request.items[item.item_index].request.lora_request
-                sequences = []
-                for sequence in _materialized_sequences(item):
-                    # Stop completions already carry their requested boundary.
-                    suffix = sequence.token_ids
-                    if sequence.finish_reason == "length":
-                        suffix += end_suffix
+
+                def make_beam(
+                    suffix: tuple[int, ...],
+                    score: float,
+                    finish_reason: Literal["length", "stop"],
+                    stop_reason: int | None,
+                ) -> BeamSearchSequence:
                     # Finish native initialization before enabling lazy setters.
                     beam = BeamSearchSequence(
                         orig_prompt=prompt,
                         tokens=[],
                         logprobs=[],
                         lora_request=lora_request,
-                        cum_logprob=float(cast(float, sequence.cumulative_logprob)),
+                        cum_logprob=score,
                         text=cast(Any, (materializer, suffix)),
-                        finish_reason=sequence.finish_reason,
-                        stop_reason=sequence.stop_token_id,
+                        finish_reason=finish_reason,
+                        stop_reason=stop_reason,
                     )
                     if _LazyMaterializedBeamSequence is BeamSearchSequence:
                         materializer(beam, suffix)
                     else:
                         beam.__class__ = _LazyMaterializedBeamSequence
-                    sequences.append(beam)
+                    return beam
+
+                if isinstance(item.sequences, BeamSequenceColumns):
+                    # Only complete, length-terminated paths use columns. Build
+                    # native beams directly, without intermediate sequence objects.
+                    tokens, scores, _ = sequence_columns(item.sequences)
+                    if scores is None:
+                        raise ValueError("full Beam output requires cumulative logprobs")
+                    sequences = [
+                        make_beam(tuple(row) + end_suffix, score, "length", None)
+                        for row, score in zip(tokens.tolist(), scores.tolist(), strict=True)
+                    ]
+                else:
+                    # Stop completions already carry their requested boundary.
+                    sequences = [
+                        make_beam(
+                            seq.token_ids + (end_suffix if seq.finish_reason == "length" else ()),
+                            float(cast(float, seq.cumulative_logprob)),
+                            seq.finish_reason,
+                            seq.stop_token_id,
+                        )
+                        for seq in _materialized_sequences(item)
+                    ]
                 converted.append(BeamSearchOutput(sequences=sequences))
             return converted
         except BeamSearchEngineError:
