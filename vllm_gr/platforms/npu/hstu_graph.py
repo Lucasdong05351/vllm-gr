@@ -34,7 +34,7 @@ class _Capture:
 
 
 class UniformHSTURanker:
-    """Run a tensor-only HSTU scorer for one fixed batch and history length.
+    """Run a tensor-only HSTU scorer for one fixed batch layout.
 
     Each CPU row contains [item, action] pairs followed by a fixed number
     of candidates. The callback takes folded features and user IDs and
@@ -43,9 +43,13 @@ class UniformHSTURanker:
 
     One synchronous caller owns the ranker. Capture explicitly before
     serving, and close before changing weights or attention configuration.
-    Use a separate ranker and attention metadata for each shape.
-    Ragged requests must stay on the general ranking path. Use the item
-    embedding table size for ID validation and the model's separate
+    Use a separate ranker and attention metadata for each
+    ``(batch_size, history_length, candidate_count)`` key. Different layouts
+    can have the same packed width. Before selecting a ranker, check each
+    row's history length and candidate count in the request metadata.
+    Route mixed layouts to the general ranking path.
+
+    Use the item embedding table size for ID validation and the model's separate
     input_item_vocab_size for the action offset when they differ.
     """
 

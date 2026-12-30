@@ -55,6 +55,33 @@ def test_hstu_offline_batch() -> None:
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
+def test_equal_packed_width_with_different_candidate_boundaries() -> None:
+    native = pytest.importorskip("vllm.logprobs")
+
+    def score(features: UniformHSTUFeatures, users: torch.Tensor) -> torch.Tensor:
+        return features["candidate_ids"].reshape(users.numel(), -1).float()
+
+    ids = torch.tensor([[1, 33, 2, 3, 4, 5]])
+    positions = torch.arange(6).view(1, 6)
+    users = torch.tensor([0])
+    for history_length, candidates in ((2, [4, 5]), (1, [2, 3, 4, 5])):
+        ranker = UniformHSTURanker(
+            score,
+            batch_size=1,
+            history_length=history_length,
+            candidate_count=len(candidates),
+            vocab_size=40,
+            item_vocab_size=32,
+            user_vocab_size=8,
+            category_vocab_size=4,
+            context_timestamps=torch.zeros(1, dtype=torch.long),
+        )
+        expected = [{item: native.Logprob(float(item), rank=0)} for item in candidates]
+        assert ranker.rank(ids, positions, users) == [[None, *expected]]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
 def test_action_offset_is_independent_of_item_table() -> None:
     native = pytest.importorskip("vllm.logprobs")
 
