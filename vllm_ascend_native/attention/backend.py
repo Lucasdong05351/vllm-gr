@@ -95,6 +95,10 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("Ascend V2 does not support quantized attention outputs")
         if isinstance(attn_metadata, BeamDecodeMetadata):
+            if attn_metadata.direct_writer is not None:
+                return attn_metadata.direct_writer(
+                    self, layer, query, key, value, kv_cache, attn_metadata, output
+                )
             from ..ops.xllm import xattention
 
             suffix_k, suffix_v = attn_metadata.suffix_caches[layer.layer_name]

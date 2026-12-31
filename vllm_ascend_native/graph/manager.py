@@ -15,6 +15,7 @@ import torch
 from ..attention.metadata import AscendAttentionMetadata, BeamDecodeMetadata
 from ..beam.state import PackedSuffixKV
 from . import _cleanup_on_graph_error
+from .bsnd_last_row import BSND_KEY, LAST_ROW_KEY, exact_last_row
 from .decode import DecodeGraph, DecodeGraphMixin, PiecewiseDecode
 from .prefill import PrefillGraph, PrefillGraphMixin, parse_bsnd_specs
 
@@ -82,6 +83,18 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         self.settings = settings
         self.offline_beam = settings.offline_beam
         self.options = options
+        # The native settings count Decode steps after the Prefill decision.
+        self.last_row_enabled = bool(
+            options.get("enable_bsnd_last_row")
+            and constrained
+            and settings.offline
+            and not settings.user_kv
+            and settings.width == 128
+            and settings.steps == 2
+            and not options.get("enable_static_kernel")
+            and not options.get("enable_super_kernel")
+        )
+        self.last_row_replays = 0
         config = runner.vllm_config
         max_context = config.model_config.max_model_len
         scheduler = config.scheduler_config
@@ -323,6 +336,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             "cols": self.cols,
             "extra_blocks": self.extra_blocks,
             **({"kv_zero_page": True} if self.use_zero_page else {}),
+            **({"bsnd_last_row": True} if self.last_row_enabled else {}),
             "options": self.options,
         }
 
@@ -413,6 +427,8 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         self._capture_piecewise_decode()
         for total, batch in self.bsnd_specs:
             self._capture_prefill("BSND", total, batch)
+        if self.last_row_enabled and BSND_KEY in self.prefill:
+            self._capture_last_row()
         # TND replays are serialized on the serving stream. Capture the largest
         # bucket first so smaller graphs can reuse its fixed-address FIA scratch.
         shared_workspaces: list[torch.Tensor] = []
@@ -527,13 +543,19 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
     def _capture(self, entry, metadata: AscendAttentionMetadata | BeamDecodeMetadata):
         assert self.capture_stream is not None
 
-        def forward():
+        def run():
             # Use optimized FX fragments for warmup and FULL capture, except
             # for BNSD which must preserve the eager fallback's model path.
             compiled = not (isinstance(entry, PrefillGraph) and entry.layout == "BNSD")
             return self.runner._forward_hidden(
                 entry.ids, entry.positions, metadata, use_compiled=compiled
             )
+
+        def forward():
+            if isinstance(entry, PrefillGraph) and entry.last_row is not None:
+                with entry.last_row.activate():
+                    return run()
+            return run()
 
         serving = torch.npu.current_stream()
         self.capture_stream.wait_stream(serving)
@@ -609,7 +631,16 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             forward()
 
     @torch.inference_mode()
-    def replay(self, ids, positions, metadata, *, user_kv_prefill=None, require_full_decode=False):
+    def replay(
+        self,
+        ids,
+        positions,
+        metadata,
+        *,
+        user_kv_prefill=None,
+        require_full_decode=False,
+        logits_indices=None,
+    ):
         if self._task_update_error is not None:
             raise RuntimeError(
                 "ACL Graph task update failed; restart the worker"
@@ -632,6 +663,18 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             if hidden is None and not require_full_decode:
                 self.decode_fallbacks += 1
             return hidden
+        if (
+            logits_indices is not None
+            and self.last_row_enabled
+            and user_kv_prefill is None
+            and not require_full_decode
+            and exact_last_row(ids, positions, metadata, logits_indices)
+        ):
+            last_row = self.prefill.get(LAST_ROW_KEY)
+            if last_row is not None and last_row.ready:
+                hidden = self._replay_bsnd(last_row, ids, positions, metadata, [1024])
+                self.last_row_replays += 1
+                return hidden
         return self._replay_prefill(ids, positions, metadata, user_kv_prefill=user_kv_prefill)
 
     def status(self):
@@ -651,7 +694,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         prefill_shapes = sorted(
             ("BNSD", entry.capacity, entry.batch) if shape[0] == "BNSD" else shape
             for shape, entry in self.prefill.items()
-            if entry.ready
+            if entry.ready and shape != LAST_ROW_KEY
         )
         status = {
             "mode": "acl_graph" if decode_shapes or prefill_shapes or piecewise_shape else "eager",
@@ -680,6 +723,12 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             "replays": dict(self.replays),
             "misses": self.misses,
         }
+        if getattr(self, "options", {}).get("enable_bsnd_last_row"):
+            last_row = self.prefill.get(LAST_ROW_KEY)
+            status.update(
+                bsnd_last_row_ready=last_row is not None and last_row.ready,
+                bsnd_last_row_replays=self.last_row_replays,
+            )
         if self.piecewise is not None and self.piecewise.ready:
             from .piecewise import piecewise_capture_count, piecewise_fragment_replays
 
@@ -696,6 +745,16 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
                 from ..compilation.compiler import load_static_kernel
 
                 cleanup.callback(load_static_kernel().uninstall_static_kernel)
+            failed = getattr(self, "_direct_950_failed", None)
+            if failed is not None:
+                self._direct_950_failed = None
+                if failed.graph is not None:
+                    cleanup.callback(failed.graph.reset)
+            direct = getattr(self, "_direct_950_cache", None)
+            if direct is not None:
+                self._direct_950_cache = self._direct_950_active = None
+                self.decode[(1, 128)] = direct.original
+                cleanup.callback(direct.entry.graph.reset)
             entries: tuple[DecodeGraph | PrefillGraph, ...] = (
                 *self.decode.values(),
                 *self.prefill.values(),

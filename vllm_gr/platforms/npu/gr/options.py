@@ -19,12 +19,10 @@ def read_execution_options(config):
     options = (config.additional_config or {}).get(OPTIONS_KEY, {})
     if isinstance(options, Mapping) and "stage_lm_head" in options:
         raise ValueError("ascend_gr.stage_lm_head has moved to gr.npu_stage_lm_head")
-    if not isinstance(options, Mapping) or options.keys() - {
-        "enable_static_kernel",
-        "enable_super_kernel",
-    }:
+    supported = {"enable_static_kernel", "enable_super_kernel", "enable_bsnd_last_row"}
+    if not isinstance(options, Mapping) or options.keys() - supported:
         raise ValueError("Unknown Ascend GR backend option")
-    for key in ("enable_static_kernel", "enable_super_kernel"):
+    for key in options:
         if type(options.get(key, False)) is not bool:
             raise ValueError(f"Ascend {key} must be a boolean")
     return options

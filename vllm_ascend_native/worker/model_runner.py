@@ -331,6 +331,7 @@ class AscendModelRunner:
                 qualified
                 or options.get("enable_static_kernel")
                 or options.get("enable_super_kernel")
+                or options.get("enable_bsnd_last_row")
             ):
                 signature = _weight_storage_signature(self.model)
             if signature is None:
@@ -557,7 +558,17 @@ class AscendModelRunner:
                     metadata,
                     user_kv_prefill=user_kv_prefill,
                     require_full_decode=require_full_decode,
+                    logits_indices=logits_indices,
                 )
+                # Only the exact single-prompt BSND graph has already selected
+                # the requested row. An ordinary graph still returns all rows.
+                if (
+                    hidden is not None
+                    and logits_indices == (1023,)
+                    and len(input_ids) == 1024
+                    and hidden.shape == (1, 2048)
+                ):
+                    indices = None
             if hidden is None:
                 if user_kv_prefill is not None:
                     raise self._replay_error("user_kv requires a live exact TND Prefill graph")

@@ -48,6 +48,9 @@ if TYPE_CHECKING:
     from vllm_gr.v1.beam.dispatch import GRDispatchSession, GRStageMetadata
 
     from .constraints import AscendConstraintBackend
+    from .selector_950 import Selector950
+    from .session_inputs_950 import SessionInputs950
+    from .unit_score_950 import UnitScore950
 
 
 class _SuffixProfile(NamedTuple):
@@ -196,6 +199,9 @@ class AscendBeamExecution:
         self._temperatures: torch.Tensor | None = None
         self._prefix_lens: torch.Tensor | None = None
         self._decode_positions: tuple[torch.Tensor, ...] = ()
+        self._session_inputs_950: SessionInputs950 | None = None
+        self._selector_950: Selector950 | None = None
+        self._unit_score_950: UnitScore950 | None = None
         self._prompt_block_rows = ()
         self._decode_block_table: torch.Tensor | None = None
         self.trie_ids: tuple[int, ...] = ()
@@ -221,6 +227,9 @@ class AscendBeamExecution:
     def refresh_projection_weights(self):
         """Rebuild derived LM-head rows for every retained table after reload."""
         self.assert_drained()
+        self._session_inputs_950 = None
+        self._selector_950 = None
+        self._unit_score_950 = None
         if not self.stage_lm_head:
             return
         if self.constraint_backend is not None:
@@ -436,7 +445,56 @@ class AscendBeamExecution:
             self._failed = True
             raise
 
+    def configure_unit_score_950(self, enabled: bool, *, verify: bool = False) -> dict | None:
+        """Select a scorer for this drained execution only."""
+        self.assert_drained()
+        if not enabled:
+            if self._unit_score_950 is not None:
+                self._unit_score_950.assert_owner(self)
+                self._unit_score_950 = None
+            return None
+        if self._unit_score_950 is not None:
+            raise RuntimeError("Unit scoring already enabled for this execution")
+        from .unit_score_950 import UnitScore950
+
+        plan = UnitScore950.create(self, verify=verify)
+        self._unit_score_950 = plan
+        return plan.hits if plan is not None else None
+
+    def configure_selector_950(self, enabled: bool, *, verify: bool = False) -> dict | None:
+        """Switch a drained execution only. Unsupported configurations stay native."""
+        self.assert_drained()
+        if not enabled:
+            if self._selector_950 is not None:
+                self._selector_950.assert_owner(self)
+                self._selector_950 = None
+            return None
+        if self._selector_950 is not None:
+            raise RuntimeError("Beam selector already enabled for this execution")
+        from .selector_950 import Selector950
+
+        plan = Selector950.create(self, select_xllm_beams, verify=verify)
+        self._selector_950 = plan
+        return plan.hits if plan is not None else None
+
+    def configure_session_inputs_950(self, enabled: bool) -> bool:
+        """Opt in only on a drained offline execution. Disabling discards idle views."""
+        if not enabled:
+            # An active request owns its live views until its existing terminal fence.
+            self._session_inputs_950 = None
+            return True
+        self.assert_drained()
+        if self._session_inputs_950 is not None:
+            raise RuntimeError("Session input reuse is already active")
+        from .session_inputs_950 import SessionInputs950
+
+        self._session_inputs_950 = SessionInputs950.create(self)
+        return self._session_inputs_950 is not None
+
     def _prepare_session_inputs(self, metadata, view):
+        reuse = self._session_inputs_950
+        if reuse is not None and reuse.begin(self, metadata, view):
+            return
         params = metadata.beam_params
         device = self.runner.device
         if params.max_tokens == 1:
@@ -539,6 +597,9 @@ class AscendBeamExecution:
         if self.suffix is None:
             steps = metadata.beam_params.max_tokens - 1
             graph = runner.graph_manager
+            direct = getattr(graph, "_direct_950_active", None)
+            if direct is not None:
+                direct.select(graph, self, metadata, view)
             # All banks in a session need the same history capacity so a
             # width transition may enter or leave a captured shape.
             if graph is not None and graph.decode and steps <= graph.steps:
@@ -620,13 +681,19 @@ class AscendBeamExecution:
                 prefixes[:, : metadata.stage_index].copy_(
                     self.beams.sequences.reshape(view.num_execution_rows, -1).to(torch.int32)
                 )
-            candidates = self._active_backend.select_for_rows(
-                logits.contiguous(),
-                ConstraintMetadata(
-                    prefixes, temperatures, metadata.stage_index, view.candidate_top_k
-                ),
-                view.expand_per_request(self.trie_ids),
+            packed = logits.contiguous()
+            constraint = ConstraintMetadata(
+                prefixes, temperatures, metadata.stage_index, view.candidate_top_k
             )
+            roots = view.expand_per_request(self.trie_ids)
+            plan = self._unit_score_950
+            unit_scorer = plan.bind(self, metadata, view) if plan is not None else None
+            if unit_scorer is None:
+                candidates = self._active_backend.select_for_rows(packed, constraint, roots)
+            else:
+                candidates = self._active_backend.select_for_rows(
+                    packed, constraint, roots, unit_scorer=unit_scorer
+                )
         elif self.sid_vocab is not None:
             candidates = select_sid_stage_candidates(
                 logits,
@@ -645,7 +712,10 @@ class AscendBeamExecution:
                 workspace=self.runner.candidate_workspace,
             )
 
-        if use_xllm:
+        if use_xllm and self._selector_950 is not None:
+            assert self.beams is not None
+            decision = self._selector_950.select(self, metadata, view, candidates)
+        elif use_xllm:
             assert self.beams is not None
             decision = select_xllm_beams(
                 self.beams,
@@ -680,6 +750,10 @@ class AscendBeamExecution:
     def _reorder_suffix(self, view, decision: BeamDecision, decode_step: int) -> None:
         assert self.suffix is not None
         if decision.group_prefix_sums is not None:
+            plan = getattr(self, "_first_slot_950", None)
+            if plan is not None and plan.accepts(self, view, decision, decode_step):
+                plan.reorder(self.suffix, decision)
+                return
             reorder_xllm_suffix(
                 self.suffix, decision.parent_indices, decision.group_prefix_sums, decode_step
             )
@@ -763,6 +837,8 @@ class AscendBeamExecution:
         self._release_after_fence()
 
     def _release_after_fence(self):
+        reuse = self._session_inputs_950
+        reusable = reuse.after_fence(self) if reuse is not None else None
         self._terminal_source = None
         for rid in self.request_ids:
             self.runner.requests.pop(rid, None)
@@ -786,6 +862,8 @@ class AscendBeamExecution:
         if version is not None:
             assert self.constraint_backend is not None
             self.constraint_backend.release(version)
+        if reuse is not None and reuse is self._session_inputs_950:
+            reuse.publish(reusable)
 
     def retire(self, frame):
         metadata = getattr(frame, GR_RETIRE_OUTPUT_ATTR)
@@ -820,6 +898,9 @@ class AscendBeamExecution:
             self.runner.requests.pop(rid, None)
 
     def close(self):
+        self._session_inputs_950 = None
+        self._selector_950 = None
+        self._unit_score_950 = None
         if self.session is not None or self._terminal_pending is not None:
             self._release()
         self._terminal_host_buffer = None
