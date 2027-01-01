@@ -81,7 +81,7 @@ def test_unmatched_fragment_does_not_narrow(reason: str) -> None:
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "mode", ["last", "first", "stale", "constant", "signed_zero", "nan", "small_vocab"]
+    "mode", ["last", "first", "stale", "noop", "constant", "signed_zero", "nan", "small_vocab"]
 )
 def test_qualification_uses_two_distinguishable_rows_and_compares_bits(mode: str) -> None:
     vocab = 2 if mode == "small_vocab" else 17
@@ -98,6 +98,9 @@ def test_qualification_uses_two_distinguishable_rows_and_compares_bits(mode: str
         )
 
     full, compact = entry(storage), entry(storage[-1:])
+    if mode == "noop":
+        # A stale shared buffer can already contain the first correct answer.
+        storage[-1, 0] = row._FINAL_TOKENS[0]
     compact.last_row = plan
     pointers = [(e.ids.data_ptr(), e.positions.data_ptr()) for e in (full, compact)]
 
@@ -114,9 +117,9 @@ def test_qualification_uses_two_distinguishable_rows_and_compares_bits(mode: str
             storage[-1, 0] = 7
 
     def candidate() -> None:
-        # The graphs share the last output row. Capture the reference before
-        # this write or an incorrect replay would compare against itself.
-        ids = seen[0] if mode == "stale" else compact.ids
+        if mode == "noop":
+            return
+        ids = seen[0] if mode == "stale" and seen else compact.ids
         compact.output[0, 0] = 7 if mode == "constant" else ids[0 if mode == "first" else -1]
         if mode == "signed_zero":
             compact.output[0, 1] = -0.0
@@ -127,10 +130,12 @@ def test_qualification_uses_two_distinguishable_rows_and_compares_bits(mode: str
     compact.graph.replay.side_effect = candidate
     assert row.qualify_last_row(full, compact, vocab) is (mode == "last")
     assert plan.ready is (mode == "last")
-    if mode in ("last", "stale", "constant"):
+    if mode in ("last", "stale", "noop", "constant"):
         assert len(seen) == 2
         assert torch.equal(seen[0][:-1], seen[1][:-1])
         assert seen[0][-1] != seen[1][-1]
+    if mode == "noop":
+        assert plan.qualified == 1
     if mode == "small_vocab":
         assert not seen
     if mode == "last":

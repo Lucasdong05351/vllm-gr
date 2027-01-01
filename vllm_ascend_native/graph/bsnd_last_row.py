@@ -173,16 +173,17 @@ def qualify_last_row(full, compact, vocab_size):
         for entry in (full, compact):
             entry.ids.copy_(ids)
             entry.positions.copy_(positions)
+        # Snapshot the candidate first. The full graph could otherwise write
+        # the expected row into shared storage even if the candidate did nothing.
+        compact.graph.replay()
+        actual = compact.output.to(device="cpu", copy=True)
         full.graph.replay()
-        # The shared pool can be overwritten by the next replay.
         expected = full.output[-1:].to(device="cpu", copy=True).view(torch.int16)
         first = full.output[:1].to(device="cpu", copy=True).view(torch.int16)
         if torch.equal(first, expected) or (
             previous is not None and torch.equal(previous, expected)
         ):
             return False
-        compact.graph.replay()
-        actual = compact.output.cpu()
         if not actual.isfinite().all() or not torch.equal(expected, actual.view(torch.int16)):
             return False
         plan.qualified += 1
