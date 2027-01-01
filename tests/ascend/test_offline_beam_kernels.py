@@ -3,6 +3,7 @@
 """First-slot KV reorder eligibility for fixed-width, in-process Ascend graphs."""
 
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
@@ -28,7 +29,7 @@ def _offline_config(monkeypatch: pytest.MonkeyPatch) -> tuple[SimpleNamespace, G
     monkeypatch.setitem(vars(envs), "VLLM_ENABLE_V1_MULTIPROCESSING", False)
     table = ConstraintTableSpec(
         enabled=True,
-        path="/tmp/table.safetensors",
+        path=str(Path(__file__).resolve().with_name("table.safetensors")),
         max_top_k=128,
         artifact_digest="sha256:" + "a" * 64,
         tokenizer_digest="sha256:" + "b" * 64,
@@ -193,3 +194,47 @@ def test_failed_startup_clears_inproc_scope() -> None:
     ):
         core_client.GRInprocClient(Mock(), Mock(), False)
     assert not core_client.building_gr_inproc_core()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_950_requires_opted_in_offline_graph_and_actual_inproc_core(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm import envs
+
+    from vllm_gr.engine.startup import offline_llm_construction
+    from vllm_gr.platforms.npu.gr.graph import build_graph_manager
+    from vllm_gr.platforms.npu.gr.options import read_execution_options
+    from vllm_gr.v1.engine import core_client
+
+    config, gr = _offline_config(monkeypatch)
+    runner = SimpleNamespace(device=torch.device("cpu"), vllm_config=config)
+    monkeypatch.setattr(torch.npu, "get_soc_version", lambda: 260)
+    options = {"enable_first_slot_950": True}
+    config.additional_config["ascend_gr"] = options
+
+    def build(*, constrained: bool = True) -> Any:
+        return build_graph_manager(
+            runner, gr, read_execution_options(config), constrained=constrained
+        )
+
+    with offline_llm_construction():
+        assert not build().offline_beam
+    monkeypatch.setattr(core_client, "building_gr_inproc_core", lambda: True)
+    assert not build().offline_beam
+    with offline_llm_construction():
+        assert not build(constrained=False).offline_beam
+        assert build().offline_beam
+        assert not gr.deployment.prefill_graph_enabled
+        assert not build().status()["first_slot_950_ready"]
+        with monkeypatch.context() as local:
+            local.setitem(vars(envs), "VLLM_ENABLE_V1_MULTIPROCESSING", True)
+            assert not build().offline_beam
+        options["enable_first_slot_950"] = False
+        assert not build().offline_beam
+        options.clear()
+        assert "first_slot_950_reorders" not in build().status()
+        assert not build().offline_beam
+        monkeypatch.setattr(torch.npu, "get_soc_version", lambda: 220)
+        assert build().offline_beam  # A2 still defaults to the existing path.

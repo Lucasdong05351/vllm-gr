@@ -67,7 +67,9 @@ class DecodeGraphMixin:
         lengths = torch.full((batch,), prefix, dtype=torch.int32, device=self.device)
         step = torch.ones(1, dtype=torch.int32, device=self.device)
         if self.offline_beam:
-            bank.configure_first_slot_reorder()
+            bank.configure_first_slot_reorder(
+                enable_950=getattr(self, "options", {}).get("enable_first_slot_950", False)
+            )
         if bank.first_slot_layout:
             from ..ops.xllm.beam import warmup_first_slot_reorder
 

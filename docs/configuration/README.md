@@ -372,6 +372,17 @@ the standard decision selects the final results. Exact score ties can
 change which beams survive. See [KV reorder](../design/feature/npu_decode_execution.md#kv-reorder)
 for the operator sequence.
 
+For offline Ascend 950 (A5) engines, set the boolean
+`additional_config.ascend_gr.enable_first_slot_950` to `true` to opt in to
+in-place selection of the first suffix KV slot. It defaults to `false`.
+Use a single-rank in-process `GRLLM` with table constraints, BF16 weights,
+FULL Decode graphs, xLLM decisions and no User-history KV. Set both
+`gr.beam_width` and `gr.candidate_width` to `[128, 128, 128]` and return
+128 sequences. The validated A5 bank holds one request, 28 layers, eight
+KV heads of size 128 and two Decode slots. Prefill graphs are optional.
+Other layouts retain their existing reorder path. This option does not
+change A2 admission.
+
 ### Full-vocabulary generation
 
 Set `gr.constraint_mode: none` and leave `gr.sid_stage_vocab: false` to

@@ -49,25 +49,36 @@ same parent inherit the same history and can append distinct tokens on the
 next step.
 
 After the first Decode, only slot zero contains history. On eligible
-in-process A2 runs, the worker uses the cumulative child counts to recover
+in-process A2 runs and [opted-in Ascend 950 runs](../../configuration/README.md#xllm-fixed-width-beam-decision),
+the worker uses the cumulative child counts to recover
 the physical parent for each beam. It gathers slot zero in place and leaves
 the second slot untouched. Each kernel task reads all 128 source beams for
 one request, layer, head and K or V plane before writing any of them.
 
 The [engine checks](../../../vllm_gr/platforms/npu/gr/runtime.py) limit this
-path to single-device, in-process A2 inference with table constraints, three
+path to single-device, in-process inference with table constraints, three
 stages and fixed beam and candidate widths of 128. The worker must be
 created by `GRInprocClient`. Multiprocess clients skip first-slot warmup
 and use `select_unshared_kv` even when `VLLM_ENABLE_V1_MULTIPROCESSING=0`.
 
 The [packed bank](../../../vllm_ascend_native/beam/state.py) must be
-contiguous BF16 with 1 to 8 requests, 8 KV heads of size 128 and two slots.
+contiguous BF16 with 8 KV heads of size 128 and two slots. A2 supports 1 to
+8 requests. The Ascend 950 opt-in covers one request and 28 layers.
 The kernel addresses pairs of BF16 values with signed 32-bit offsets.
 It derives the layer count from the bank and does not read hidden states
 or FFN activations. Model admission stays with the Ascend runner. Changing
 the model name, hidden size or FFN width alone does not affect eligibility.
 Other layouts and banks without FULL graph warmup keep the native
 `select_unshared_kv` path.
+
+The existing FULL Decode bank owns its readiness. Each new eligible bank
+warms the grouped reorder once on the serving stream before capture. A
+request reset clears KV contents and keeps readiness. No additional graph or
+bank is allocated. When the Ascend 950 option is requested, graph status
+reports `first_slot_950_ready`, `first_slot_950_warmups` and
+`first_slot_950_reorders` for the current service bank. The counters record
+successful submissions separately and start over on bank replacement.
+They exclude discarded startup memory probes.
 
 The final step skips KV reorder. It uses `beam_search_rec_final_select`
 when eligible and the standard decision otherwise.

@@ -144,6 +144,14 @@ def advance_beams(
     return BeamState(sequences, scores, parent_history, valid), parents
 
 
+@dataclass(slots=True)
+class FirstSlot950Stats:
+    """Successful submissions for the lifetime of one opted-in Decode bank."""
+
+    warmups: int = 0
+    reorders: int = 0
+
+
 class PackedSuffixKV:
     """One exact batch/width suffix bank, shared with captured model graphs.
 
@@ -179,6 +187,7 @@ class PackedSuffixKV:
         self.steps = steps
         self.first_slot_layout = False
         self.first_slot_ready = False
+        self.first_slot_950: FirstSlot950Stats | None = None
         self._offsets = (
             torch.arange(batch_size, dtype=torch.long, device=device)[:, None] * beam_width
         )
@@ -198,13 +207,13 @@ class PackedSuffixKV:
             dtype=tensor.dtype,
         )
 
-    def configure_first_slot_reorder(self) -> None:
+    def configure_first_slot_reorder(self, *, enable_950: bool = False) -> None:
         """Specialize only the identity request layout owned by FULL graphs."""
         from vllm import envs
 
-        from ..runtime.soc import is_a2_soc
+        from ..runtime.soc import ASCEND_950_SOC, is_a2_soc
 
-        self.first_slot_layout = (
+        layout = (
             not envs.VLLM_ENABLE_V1_MULTIPROCESSING
             and self.storage.device.type == "npu"
             and self.storage.dtype == torch.bfloat16
@@ -213,8 +222,22 @@ class PackedSuffixKV:
             and self.storage.is_contiguous()
             # The kernel addresses pairs of BF16 elements with int32 offsets.
             and self.storage.numel() // 2 <= 2**31
-            and is_a2_soc(torch.npu.get_soc_version())
         )
+        soc = torch.npu.get_soc_version() if layout else None
+        self.first_slot_layout = soc is not None and is_a2_soc(soc)
+        # Only the single-request, 28-layer layout has been validated on 950.
+        # A2 retains its existing batch and layer range.
+        if (
+            enable_950
+            and soc == ASCEND_950_SOC
+            and self.batch_size == 1
+            and len(self.caches) == 28
+            and self.storage.storage_offset() == 0
+            and self.storage.device.index == torch.npu.current_device()
+        ):
+            self.first_slot_layout = True
+            if self.first_slot_950 is None:
+                self.first_slot_950 = FirstSlot950Stats()
 
     @torch.inference_mode()
     def reset(self) -> None:

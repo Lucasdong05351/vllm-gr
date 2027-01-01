@@ -694,6 +694,14 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             "replays": dict(self.replays),
             "misses": self.misses,
         }
+        if getattr(self, "options", {}).get("enable_first_slot_950"):
+            bank = self.decode_bank(1, 128, 2)
+            counts = bank.first_slot_950 if bank is not None else None
+            status.update(
+                first_slot_950_ready=counts is not None and bank.first_slot_ready,
+                first_slot_950_warmups=counts.warmups if counts is not None else 0,
+                first_slot_950_reorders=counts.reorders if counts is not None else 0,
+            )
         if self.piecewise is not None and self.piecewise.ready:
             from .piecewise import piecewise_capture_count, piecewise_fragment_replays
 

@@ -22,6 +22,7 @@ def build_graph_manager(runner, gr, options, *, constrained=False):
     config = runner.vllm_config
     deployment = gr.deployment
     table = runtime_constraint_table(gr)
+    offline = building_offline_llm()
     settings = GraphSettings(
         max_batch=beam_capacity(gr, config.scheduler_config)[0],
         batch_sizes=deployment.beam_batch_sizes,
@@ -39,8 +40,16 @@ def build_graph_manager(runner, gr, options, *, constrained=False):
             map(parse_cached_prefill_spec, deployment.npu_cached_prefill_specs or ())
         ),
         generation=CONSTRAINT_TABLE_MAX_DECODE_STEPS if table is not None and table.enabled else 1,
-        offline=building_offline_llm(),
-        offline_beam=use_offline_beam_kernels(config),
+        offline=offline,
+        offline_beam=use_offline_beam_kernels(
+            config,
+            enable_first_slot_950=bool(
+                options.get("enable_first_slot_950")
+                and offline
+                and constrained
+                and not gr.user_kv.enabled
+            ),
+        ),
         user_kv=gr.user_kv.enabled,
         repeat_prefill_shapes=gr.user_kv.repeat_prefill_shapes,
         user_kv_max_blocks=gr.user_kv.max_blocks or 0,

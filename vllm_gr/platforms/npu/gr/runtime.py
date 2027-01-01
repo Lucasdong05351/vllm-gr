@@ -3,7 +3,7 @@
 """Runtime and kernel eligibility policy for the GR Ascend distribution."""
 
 from vllm_ascend_native.runtime import runtime
-from vllm_ascend_native.runtime.soc import is_a2_soc
+from vllm_ascend_native.runtime.soc import ASCEND_950_SOC, is_a2_soc
 from vllm_gr.platforms import compat
 
 
@@ -31,7 +31,7 @@ def check_runtime() -> dict[str, str]:
     return {"platform": "ascend", "cann": cann, **{name: actual for name, actual, _ in versions}}
 
 
-def use_offline_beam_kernels(config) -> bool:
+def use_offline_beam_kernels(config, *, enable_first_slot_950: bool = False) -> bool:
     """Check the execution mode. Each graph bank checks its own packed KV layout."""
     import torch
     from vllm import envs
@@ -58,7 +58,7 @@ def use_offline_beam_kernels(config) -> bool:
     gr = GRConfig.from_vllm_config(config)
     table = runtime_constraint_table(gr)
     plan = gr.deployment
-    return (
+    if not (
         gr.beam_graph_active
         and gr.npu_xllm_beam_decision
         and gr.beam_max_decode_steps == 3
@@ -67,8 +67,10 @@ def use_offline_beam_kernels(config) -> bool:
         and table is not None
         and table.enabled
         and torch.npu.is_initialized()
-        and is_a2_soc(torch.npu.get_soc_version())
-    )
+    ):
+        return False
+    soc = torch.npu.get_soc_version()
+    return is_a2_soc(soc) or (enable_first_slot_950 and soc == ASCEND_950_SOC)
 
 
 def check_triton_environment(report):

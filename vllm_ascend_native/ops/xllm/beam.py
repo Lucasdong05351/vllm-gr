@@ -145,6 +145,8 @@ def warmup_first_slot_reorder(suffix: PackedSuffixKV) -> None:
     prefix = torch.arange(1, width + 1, device=suffix.storage.device, dtype=torch.int32)
     reorder_first_slot(suffix.storage, prefix.expand(suffix.batch_size, width).contiguous())
     suffix.first_slot_ready = True
+    if suffix.first_slot_950 is not None:
+        suffix.first_slot_950.warmups += 1
 
 
 def _can_reorder_first_slot(suffix: PackedSuffixKV, prefix: torch.Tensor, step: int) -> bool:
@@ -175,6 +177,8 @@ def reorder_xllm_suffix(
         # The initial reset cleared slot one in every layer, so gathering
         # only slot zero is equivalent to a full copy.
         reorder_first_slot(suffix.storage, prefix)
+        if suffix.first_slot_950 is not None:
+            suffix.first_slot_950.reorders += 1
         return
 
     keys, values = zip(*suffix.caches.values(), strict=True)
