@@ -40,6 +40,7 @@ from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
 from .candidates import select_sid_stage_candidates, select_unconstrained_candidates
+from .input_reuse import BeamInputReuse
 from .projection import StageProjection, StageVocabulary
 
 if TYPE_CHECKING:
@@ -196,6 +197,7 @@ class AscendBeamExecution:
         self._temperatures: torch.Tensor | None = None
         self._prefix_lens: torch.Tensor | None = None
         self._decode_positions: tuple[torch.Tensor, ...] = ()
+        self.input_reuse = BeamInputReuse(self) if options.get("enable_beam_input_reuse") else None
         self._prompt_block_rows = ()
         self._decode_block_table: torch.Tensor | None = None
         self.trie_ids: tuple[int, ...] = ()
@@ -221,6 +223,8 @@ class AscendBeamExecution:
     def refresh_projection_weights(self):
         """Rebuild derived LM-head rows for every retained table after reload."""
         self.assert_drained()
+        if self.input_reuse is not None:
+            self.input_reuse.invalidate()
         if not self.stage_lm_head:
             return
         if self.constraint_backend is not None:
@@ -437,6 +441,8 @@ class AscendBeamExecution:
             raise
 
     def _prepare_session_inputs(self, metadata, view):
+        if self.input_reuse is not None and self.input_reuse.begin(self, metadata, view):
+            return
         params = metadata.beam_params
         device = self.runner.device
         if params.max_tokens == 1:
@@ -763,6 +769,8 @@ class AscendBeamExecution:
         self._release_after_fence()
 
     def _release_after_fence(self):
+        reuse = self.input_reuse
+        values = reuse.after_fence(self) if reuse is not None else None
         self._terminal_source = None
         for rid in self.request_ids:
             self.runner.requests.pop(rid, None)
@@ -786,6 +794,8 @@ class AscendBeamExecution:
         if version is not None:
             assert self.constraint_backend is not None
             self.constraint_backend.release(version)
+        if reuse is not None:
+            reuse.publish(values)
 
     def retire(self, frame):
         metadata = getattr(frame, GR_RETIRE_OUTPUT_ATTR)
@@ -820,6 +830,7 @@ class AscendBeamExecution:
             self.runner.requests.pop(rid, None)
 
     def close(self):
+        self.input_reuse = None
         if self.session is not None or self._terminal_pending is not None:
             self._release()
         self._terminal_host_buffer = None

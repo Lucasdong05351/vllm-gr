@@ -96,6 +96,9 @@ def sample_tokens(runner: GRRunner, grammar_output):
 
 def graph_status(runner: GRRunner):
     status = runner.graph_status()
+    execution = runner.beam_execution
+    if isinstance(execution, AscendBeamExecution) and execution.input_reuse is not None:
+        status = {**status, "beam_input_reuse": execution.input_reuse.counts.copy()}
     shapes = status.get("decode_shapes", [])
     return {
         "full_dispatches": 0,

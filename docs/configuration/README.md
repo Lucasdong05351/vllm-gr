@@ -349,6 +349,30 @@ adds the resolved device memory target, Beam workspace capacity, reserved
 memory, and graph capture plan to the native startup-plan fingerprint.
 See [Resolved plan](../design/feature/ascend_kv_startup_plan.md#resolved-plan).
 
+### Reusing read-only Beam inputs
+
+To opt in on Ascend 950, pass
+`additional_config={"ascend_gr": {"enable_beam_input_reuse": True}}` to
+`GRLLM`. The option is a boolean and defaults to `False`. It applies only to
+single-rank, in-process offline BF16 execution with an initial single-trie
+catalog, stage LM head, and no prefix caching, user KV, or KV transfer.
+Use a single 1,024-token prompt, three generation steps, fixed Beam and
+candidate widths of 128, positive zero temperature, and 128 results with
+cumulative scores and no parent indices. Both the BSND Prefill graph and
+the two Decode replays must be available.
+
+Each worker can retain one packed buffer of temperature, prompt length, and
+Decode positions after the terminal copy completes and the catalog lease is
+released. Tokens, physical block mappings, and KV remain request-specific.
+A different shape, stream, or catalog falls back to normal preparation and
+discards the entry. Weight reload and shutdown also clear it.
+
+When enabled, `llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]`
+includes `beam_input_reuse`. Compare snapshots outside the timed loop.
+`fills` counts eligible preparations, `hits` counts reused buffers,
+`fallbacks` counts ineligible requests, and `published` counts buffers
+returned to the cache after successful graph replay and retirement.
+
 ### xLLM fixed-width Beam decision
 
 Ascend Beam Decode always uses xLLM XAttention. After the forward pass,

@@ -22,10 +22,11 @@ def read_execution_options(config):
     if not isinstance(options, Mapping) or options.keys() - {
         "enable_static_kernel",
         "enable_super_kernel",
+        "enable_beam_input_reuse",
     }:
         raise ValueError("Unknown Ascend GR backend option")
-    for key in ("enable_static_kernel", "enable_super_kernel"):
-        if type(options.get(key, False)) is not bool:
+    for key, value in options.items():
+        if type(value) is not bool:
             raise ValueError(f"Ascend {key} must be a boolean")
     return options
 
