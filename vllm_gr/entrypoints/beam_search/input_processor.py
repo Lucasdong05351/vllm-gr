@@ -155,12 +155,12 @@ def _prepare_prompt(request: EngineCoreRequest, begin_token_id: int | None) -> l
         # The batch contract normalizes the sequence exactly once; copying it
         # here only to convert it later would unbox every token twice.
         return original
-    if type(original) is list and original:
+    if type(original) is list and (count := len(original)):
         # Write signed int64s directly into the final buffer. Unlike an
         # ndarray cast, pack_into rejects floats and out-of-range integers.
-        owned = np.empty(len(original) + 1, dtype=np.int64)
+        owned = np.empty(count + 1, dtype=np.int64)
         try:
-            struct.pack_into(f"={len(original)}q", owned, 0, *original)
+            struct.pack_into(f"={count}q", owned, 0, *original)
         except (struct.error, TypeError, OverflowError) as error:
             raise BeamContractError(
                 f"prompt_token_ids must contain int64 token ids: {error}"

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, Literal, NoReturn, cast
+from typing import Any, NoReturn, cast
 
 from vllm.inputs import tokens_input
 
@@ -16,7 +16,11 @@ from vllm_gr.entrypoints.beam_search.protocol import (
     OfflineBeamSearchRequest,
     OnlineBeamSearchRequest,
 )
-from vllm_gr.entrypoints.common.detokenization import fast_batch_decode, fast_decode
+from vllm_gr.entrypoints.common.detokenization import (
+    fast_batch_decode,
+    fast_decode,
+    get_native_decode,
+)
 from vllm_gr.models.tokenizer import can_share_prompt_decode
 from vllm_gr.outputs import CompactBeamSearchOutput, CompactBeamSearchSequence
 from vllm_gr.v1.beam.batch_contracts import (
@@ -146,10 +150,12 @@ class _V1BeamTailMaterializer:
         full.extend(suffix)
         if self._shared_prompt is None:
             self._shared_prompt = can_share_prompt_decode(self._tokenizer, self._prepared)
-        if self._shared_prompt:
+        # Decoder overrides can change between lazy reads of two beams.
+        decode = get_native_decode(self._tokenizer) if self._shared_prompt else None
+        if decode is not None:
             if self._prompt_text is None:
-                self._prompt_text = fast_decode(self._tokenizer, self._prepared)
-            text = self._prompt_text + fast_decode(self._tokenizer, suffix)
+                self._prompt_text = decode(self._prepared, skip_special_tokens=False)
+            text = self._prompt_text + decode(list(suffix), skip_special_tokens=False)
         else:
             text = fast_decode(self._tokenizer, full)
         # Promote before writing so the lazy setters cannot re-enter this call.
@@ -237,51 +243,28 @@ class BeamSearchOutputProcessor:
                     self.tokenizer, prepared_prompts[item.item_index]
                 )
                 lora_request = request.items[item.item_index].request.lora_request
-
-                def make_beam(
-                    suffix: tuple[int, ...],
-                    score: float,
-                    finish_reason: Literal["length", "stop"],
-                    stop_reason: int | None,
-                ) -> BeamSearchSequence:
+                sequences = []
+                for sequence in _materialized_sequences(item):
+                    # Stop completions already carry their requested boundary.
+                    suffix = sequence.token_ids
+                    if sequence.finish_reason == "length":
+                        suffix += end_suffix
                     # Finish native initialization before enabling lazy setters.
                     beam = BeamSearchSequence(
                         orig_prompt=prompt,
                         tokens=[],
                         logprobs=[],
                         lora_request=lora_request,
-                        cum_logprob=score,
+                        cum_logprob=float(cast(float, sequence.cumulative_logprob)),
                         text=cast(Any, (materializer, suffix)),
-                        finish_reason=finish_reason,
-                        stop_reason=stop_reason,
+                        finish_reason=sequence.finish_reason,
+                        stop_reason=sequence.stop_token_id,
                     )
                     if _LazyMaterializedBeamSequence is BeamSearchSequence:
                         materializer(beam, suffix)
                     else:
                         beam.__class__ = _LazyMaterializedBeamSequence
-                    return beam
-
-                if isinstance(item.sequences, BeamSequenceColumns):
-                    # Only complete, length-terminated paths use columns. Build
-                    # native beams directly, without intermediate sequence objects.
-                    tokens, scores, _ = sequence_columns(item.sequences)
-                    if scores is None:
-                        raise ValueError("full Beam output requires cumulative logprobs")
-                    sequences = [
-                        make_beam(tuple(row) + end_suffix, score, "length", None)
-                        for row, score in zip(tokens.tolist(), scores.tolist(), strict=True)
-                    ]
-                else:
-                    # Stop completions already carry their requested boundary.
-                    sequences = [
-                        make_beam(
-                            seq.token_ids + (end_suffix if seq.finish_reason == "length" else ()),
-                            float(cast(float, seq.cumulative_logprob)),
-                            seq.finish_reason,
-                            seq.stop_token_id,
-                        )
-                        for seq in _materialized_sequences(item)
-                    ]
+                    sequences.append(beam)
                 converted.append(BeamSearchOutput(sequences=sequences))
             return converted
         except BeamSearchEngineError:

@@ -222,7 +222,7 @@ class GRLLM(LLM):
             BeamSearchClient,
         )
 
-        return BeamSearchClient(self, keep_full_columns=True)
+        return BeamSearchClient(self)
 
     def shutdown(self) -> None:
         """Attempt native teardown once, releasing the device cache only on success.

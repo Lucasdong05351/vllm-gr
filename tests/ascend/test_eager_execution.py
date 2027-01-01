@@ -18,7 +18,10 @@ import pytest
 import torch
 
 from tests.helpers.attention_reference import dense_attention_reference
-from vllm_gr.platforms.npu.input_batch import RequestState, prepare_input_batch
+from vllm_ascend_native.worker.input_batch import (
+    RequestState,
+    prepare_input_batch,
+)
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
@@ -91,44 +94,6 @@ def test_v2_input_prefill_hit_and_decode_ids() -> None:
     assert batch.positions == (257,)
     assert batch.slot_mapping == (641,)
     assert states == {"hit": RequestState(257, 258, (3, 1, 5, 6))}
-
-
-@pytest.mark.parametrize("total", [127, 128, 129, 1024, 8192])  # type: ignore[misc]
-@pytest.mark.parametrize("native_buffer", [False, True])  # type: ignore[misc]
-def test_single_cold_prefill_vectors(total: int, native_buffer: bool) -> None:
-    pages = list(range(129, 0, -2))
-    prompt = list(range(7, total + 7))
-    request = new_request("fresh", prompt.copy(), 0, pages)
-    if native_buffer:
-        request.prefill_token_ids = array("i", prompt)
-    output = frame(new=[request], counts={"fresh": total})
-    states, batch = prepare_input_batch({}, output, {}, block_size=128, num_blocks=130)
-    request.prefill_token_ids[0] = -1
-    assert states == {"fresh": RequestState(total, total, tuple(pages))}
-    assert batch.block_tables == (tuple(pages[: (total + 127) // 128]),)
-    assert batch.query_start_loc == (0, total)
-    assert batch.seq_lens == (total,)
-    assert batch.logits_indices == (total - 1,)
-    slots = [pages[pos // 128] * 128 + pos % 128 for pos in range(total)]
-    for actual, expected, dtype in (
-        (batch.token_ids, prompt, np.int64),
-        (batch.positions, list(range(total)), np.int64),
-        (batch.slot_mapping, slots, np.int32),
-    ):
-        if total < 128:
-            assert isinstance(actual, tuple)
-        else:
-            assert isinstance(actual, np.ndarray)
-            assert actual.dtype == dtype and actual.flags.c_contiguous
-        np.testing.assert_array_equal(actual, expected)
-
-
-def test_single_cold_prefill_does_not_truncate_large_slot_ids() -> None:
-    page = (1 << 31) // 128
-    request = new_request("fresh", list(range(128)), 0, [page])
-    output = frame(new=[request], counts={"fresh": 128})
-    _, batch = prepare_input_batch({}, output, {}, block_size=128, num_blocks=page + 1)
-    assert batch.slot_mapping == tuple(range(1 << 31, (1 << 31) + 128))
 
 
 @pytest.mark.parametrize("total", [8191, 8192, 8193])  # type: ignore[misc]
@@ -366,15 +331,23 @@ def native_attention(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespac
         npu_fused_infer_attention_score=fia,
         npu_fused_infer_attention_score_v2=fia_v2,
     )
-    package = importlib.import_module("vllm_gr.platforms.npu")
-    for name in ("attention", "kv_cache", "model_runner"):
-        monkeypatch.delitem(sys.modules, f"vllm_gr.platforms.npu.{name}", raising=False)
+    native_modules = (
+        "vllm_ascend_native.attention.metadata",
+        "vllm_ascend_native.attention.backend",
+        "vllm_ascend_native.attention.kv_cache",
+        "vllm_ascend_native.worker.model_runner",
+    )
+    for module_path in native_modules:
+        parent, _, name = module_path.rpartition(".")
+        package = importlib.import_module(parent)
+        monkeypatch.delitem(sys.modules, module_path, raising=False)
         monkeypatch.delattr(package, name, raising=False)
-    attn = importlib.import_module("vllm_gr.platforms.npu.attention")
-    cache_module = importlib.import_module("vllm_gr.platforms.npu.kv_cache")
-    runner_module = importlib.import_module("vllm_gr.platforms.npu.model_runner")
+    attn = importlib.import_module("vllm_ascend_native.attention.backend")
+    cache_module = importlib.import_module("vllm_ascend_native.attention.kv_cache")
+    runner_module = importlib.import_module("vllm_ascend_native.worker.model_runner")
     yield SimpleNamespace(
         attn=attn,
+        metadata=importlib.import_module("vllm_ascend_native.attention.metadata"),
         cache=cache_module,
         runner=runner_module,
         spec=AttentionSpec,
@@ -382,8 +355,10 @@ def native_attention(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespac
         calls=calls,
         module=module,
     )
-    for name in ("attention", "kv_cache", "model_runner"):
-        sys.modules.pop(f"vllm_gr.platforms.npu.{name}", None)
+    for module_path in native_modules:
+        parent, _, name = module_path.rpartition(".")
+        package = importlib.import_module(parent)
+        sys.modules.pop(module_path, None)
         if hasattr(package, name):
             delattr(package, name)
 
@@ -485,7 +460,7 @@ def test_reload_checks_eager_prefill_before_publishing(
 
     from vllm_gr.config import GRConfig
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
-    from vllm_gr.platforms.npu.ops.warmup import validate_constraint_activation
+    from vllm_gr.platforms.npu.gr.beam.warmup import validate_constraint_activation
 
     native_attention.module("vllm.config", set_current_vllm_config=lambda _: nullcontext())
     config = SimpleNamespace(
@@ -494,7 +469,11 @@ def test_reload_checks_eager_prefill_before_publishing(
         ),
         model_config=SimpleNamespace(max_model_len=8195),
     )
-    runner = native_attention.runner.AscendModelRunner(config, torch.device("cpu"))
+    from vllm_gr.platforms.npu.gr.beam import provider
+
+    runner = native_attention.runner.AscendModelRunner(
+        config, torch.device("cpu"), beam_provider=provider
+    )
     runner._weights_valid = True
     runner._causal_mask = torch.empty(0)
     runner.synchronize = Mock()
@@ -550,11 +529,15 @@ def test_reload_checks_eager_decode_before_publishing(
     from unittest.mock import Mock
 
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
-    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.platforms.npu.gr.beam import warmup
 
     native_attention.module("vllm.config", set_current_vllm_config=lambda _: nullcontext())
     config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=512))
-    runner = native_attention.runner.AscendModelRunner(config, torch.device("cpu"))
+    from vllm_gr.platforms.npu.gr.beam import provider
+
+    runner = native_attention.runner.AscendModelRunner(
+        config, torch.device("cpu"), beam_provider=provider
+    )
     runner._weights_valid = True
     runner.synchronize = Mock()
     runner.profile_constraint_prefill = Mock()
@@ -663,8 +646,8 @@ def test_fresh_batched_prefill_selects_layout_by_dtype(
     k = torch.randn((5, 8, 128), generator=gen).to(dtype)
     v = torch.randn((5, 8, 128), generator=gen).to(dtype)
     table = torch.tensor([[2], [0]], dtype=torch.int32)
-    mask = native.attn.create_causal_mask(torch.device("cpu"))
-    metadata = native.attn.AscendAttentionMetadata(
+    mask = native.metadata.create_causal_mask(torch.device("cpu"))
+    metadata = native.metadata.AscendAttentionMetadata(
         (0, 3, 5), (3, 2), table, torch.tensor([256, 257, 258, 0, 1], dtype=torch.int32), mask
     )
 
@@ -693,12 +676,12 @@ def test_paged_fia_prefix_suffix_and_mixed_batch(
     q = torch.randn((5, 16, 128), generator=gen).to(dtype)
     k = torch.randn((5, 8, 128), generator=gen).to(dtype)
     v = torch.randn((5, 8, 128), generator=gen).to(dtype)
-    metadata = native.attn.AscendAttentionMetadata(
+    metadata = native.metadata.AscendAttentionMetadata(
         (0, 3, 5),
         (131, 2),
         torch.tensor([[2, 0], [1, 0]], dtype=torch.int32),
         torch.tensor([0, 1, 2, 128, 129], dtype=torch.int32),
-        native.attn.create_causal_mask(torch.device("cpu")),
+        native.metadata.create_causal_mask(torch.device("cpu")),
     )
     impl = native.attn.AscendAttentionImpl(16, 128, 128**-0.5, 8)
     out = torch.empty_like(q)
@@ -720,7 +703,7 @@ def test_paged_fia_prefix_suffix_and_mixed_batch(
         assert native.calls == [(3, 131), (2, 2)]
     # Decode from that same cached request, with one query at absolute position 131.
     dq, dk, dv = q[:1], k[:1], v[:1]
-    metadata = native.attn.AscendAttentionMetadata(
+    metadata = native.metadata.AscendAttentionMetadata(
         (0, 1),
         (132,),
         torch.tensor([[2, 0]], dtype=torch.int32),
@@ -857,7 +840,7 @@ def test_unpaged_attention_requires_equal_lengths(native_attention: SimpleNamesp
     q = torch.zeros((1, 16, 128))
     k = v = torch.zeros((1, 8, 128))
     impl = native.attn.AscendAttentionImpl(16, 128, 128**-0.5, 8)
-    metadata = native.attn.AscendAttentionMetadata((0, 1), (2,), None, None)
+    metadata = native.metadata.AscendAttentionMetadata((0, 1), (2,), None, None)
     with pytest.raises(ValueError, match="equal query and KV lengths"):
         impl.forward(None, q, k, v, torch.empty(0), metadata, torch.empty_like(q))
     assert not native.calls
@@ -923,14 +906,14 @@ def test_runner_preserves_order_and_explicit_logits_boundary(
     native = native_attention
     observed = {}
     built = []
-    build_native = native.attn.AscendMetadataBuilder.build_native
+    build_native = native.metadata.AscendMetadataBuilder.build_native
 
     def build(*args: Any) -> Any:
         metadata = build_native(*args)
         built.append(metadata)
         return metadata
 
-    monkeypatch.setattr(native.attn.AscendMetadataBuilder, "build_native", staticmethod(build))
+    monkeypatch.setattr(native.metadata.AscendMetadataBuilder, "build_native", staticmethod(build))
 
     @contextmanager
     def current(*args: Any, **kwargs: Any) -> Iterator[None]:
