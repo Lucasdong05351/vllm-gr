@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from dataclasses import asdict, fields, make_dataclass, replace
 from multiprocessing.reduction import ForkingPickler
@@ -18,12 +19,18 @@ from vllm.inputs import tokens_input
 from vllm.lora.request import LoRARequest
 from vllm.v1.engine import EngineCoreRequest
 
+from vllm_gr.entrypoints.beam_search.client import (
+    AsyncBeamSearchClient,
+    BeamSearchClient,
+)
 from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchEngineError
+from vllm_gr.entrypoints.beam_search.input_processor import BeamSearchInputProcessor
 from vllm_gr.entrypoints.beam_search.lazy_output import _LazyMaterializedBeamSequence
 from vllm_gr.entrypoints.beam_search.output_processor import (
     BeamSearchOutputProcessor,
 )
 from vllm_gr.entrypoints.beam_search.protocol import (
+    BeamSearchSession,
     OfflineBeamSearchRequest,
     OnlineBeamSearchRequest,
 )
@@ -40,6 +47,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamRequestOutput,
     BeamSequenceColumns,
     materialize_beam_result,
+    validate_terminal_beam_batch_result,
 )
 
 
@@ -97,7 +105,11 @@ class _Tokenizer:
 
 
 def _case(
-    begin: str | None = "begin", end: str | None = "end", include_stop: bool = True
+    begin: str | None = "begin",
+    end: str | None = "end",
+    include_stop: bool = True,
+    *,
+    max_tokens: int = 3,
 ) -> tuple[
     BeamSearchOutputProcessor,
     OfflineBeamSearchRequest,
@@ -128,7 +140,7 @@ def _case(
         BEAM_BATCH_PROTOCOL_VERSION,
         "request-1",
         (BeamBatchItem(0, native),),
-        BeamBatchParams(2, 3, 0.0, (20,), False),
+        BeamBatchParams(2, max_tokens, 0.0, (20,), False),
         BeamOutputOptions(2, include_stop, True, True),
     )
     sequences = (
@@ -278,13 +290,22 @@ def test_item_order_and_empty_outputs() -> None:
     call2 = OfflineBeamSearchRequest(
         [*call.prompts, {"prompt_token_ids": [7, 8]}], call.params, output_mode="full"
     )
-    output = BeamBatchOutput((BeamRequestOutput(1, "second", first.sequences), first))
+    columns = BeamSequenceColumns(
+        1,
+        2,
+        np.asarray([3, 4], dtype="<i4").tobytes(),
+        np.asarray([-1.25], dtype="<f4").tobytes(),
+        None,
+    )
+    output = BeamBatchOutput((BeamRequestOutput(1, "second", columns), first))
     converted = processor.process_outputs(
         call2, request2, BeamBatchResult(BEAM_BATCH_PROTOCOL_VERSION, "batch", output, None)
     )
     assert converted[0].sequences[0].tokens == [7, 8, 10, 3, 4, 20]
     assert converted[0].sequences[0].orig_prompt["cache_salt"] == "second"
     assert converted[1].sequences[0].tokens == [1, 2, 10, 3, 4, 20]
+    assert converted[1].sequences[1].tokens == [1, 2, 10, 5, 20]
+    assert converted[1].sequences[1].stop_reason == 20
     empty = BeamBatchResult(BEAM_BATCH_PROTOCOL_VERSION, "batch", BeamBatchOutput(()), None)
     assert processor.process_outputs(call2, request2, empty) == []
 
@@ -367,6 +388,83 @@ def test_compact_columns_match_materialized_sequences(boundary: bool) -> None:
     expected = processor.process_outputs(call, request, materialize_beam_result(result))
     assert processor.process_outputs(call, request, result) == expected
     assert tokenizer.decode_calls == 0
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("steps", [1, 3])  # type: ignore[misc]
+@pytest.mark.parametrize("begin", [None, "begin"])  # type: ignore[misc]
+@pytest.mark.parametrize("end", [None, "end"])  # type: ignore[misc]
+def test_full_client_keeps_columns_until_public_conversion(
+    monkeypatch: pytest.MonkeyPatch, steps: int, begin: str | None, end: str | None
+) -> None:
+    from vllm_gr.entrypoints.llm import GRLLM
+
+    processor, call, request, _, tokenizer = _case(begin, end, max_tokens=steps)
+    scores = np.asarray([-1 / 3, np.finfo(np.float32).min], dtype="<f4")
+    columns = BeamSequenceColumns(
+        2,
+        steps,
+        np.arange(2 * steps, dtype="<i4").tobytes(),
+        scores.tobytes(),
+        np.zeros((2, steps), dtype="<i4").tobytes(),
+    )
+    result = BeamBatchResult(
+        BEAM_BATCH_PROTOCOL_VERSION,
+        request.batch_id,
+        BeamBatchOutput((BeamRequestOutput(0, request.batch_id, columns),)),
+        None,
+    )
+    validate_terminal_beam_batch_result(request, result)
+    engine = SimpleNamespace(wait_gr_session=lambda *_: result)
+    llm = SimpleNamespace(llm_engine=engine, get_tokenizer=lambda: tokenizer)
+    client = GRLLM._create_beam_search_client(cast(Any, llm))
+
+    def prepare(inputs: BeamSearchInputProcessor, *_: Any) -> BeamBatchRequest:
+        inputs.boundary_token_ids = (10 if begin else None, 20 if end else None)
+        return request
+
+    monkeypatch.setattr(BeamSearchInputProcessor, "process_offline_inputs", prepare)
+    standalone = BeamSearchClient(llm)
+    standalone.prepare_request(call)
+    direct = BeamSearchSession(request.batch_id, request.batch_id, object())
+    assert standalone.wait_final(direct) == materialize_beam_result(result)
+    online = AsyncBeamSearchClient(engine_client=engine)
+    direct = BeamSearchSession(request.batch_id, request.batch_id, object())
+    assert asyncio.run(online.wait_final(direct)) == materialize_beam_result(result)
+    prepared = client.prepare_request(call)
+    session = BeamSearchSession(request.batch_id, request.batch_id, object())
+    received = client.wait_final(session)
+    assert received is result
+    assert session.terminal and not session.failed
+    actual = client.build_output(call, prepared, received)[0]
+    assert tokenizer.decode_calls == 0
+    assert [beam.cum_logprob for beam in actual.sequences] == scores.tolist()
+    assert all(type(beam) is _LazyMaterializedBeamSequence for beam in actual.sequences)
+    first, second = actual.sequences
+    assert first.tokens == [1, 2] + ([10] if begin else []) + list(range(steps)) + (
+        [20] if end else []
+    )
+    assert tokenizer.decode_calls == 1
+    assert type(second) is _LazyMaterializedBeamSequence
+    expected = processor.process_outputs(call, request, materialize_beam_result(result))[0]
+    assert asdict(actual) == asdict(expected)
+    assert actual.sequences[0].tokens is not actual.sequences[1].tokens
+    assert actual.sequences[0].logprobs is not actual.sequences[1].logprobs
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_full_columns_require_scores() -> None:
+    processor, call, request, _, _ = _case()
+    columns = BeamSequenceColumns(1, 1, np.asarray([3], dtype="<i4").tobytes(), None, None)
+    result = BeamBatchResult(
+        BEAM_BATCH_PROTOCOL_VERSION,
+        request.batch_id,
+        BeamBatchOutput((BeamRequestOutput(0, request.batch_id, columns),)),
+        None,
+    )
+    with pytest.raises(BeamSearchEngineError, match="cumulative logprobs") as exc:
+        processor.process_outputs(call, request, result)
+    assert exc.value.failure.code == "output_conversion_failed"
 
 
 def test_compact_does_not_copy_prompt_or_decode_text_per_beam() -> None:
@@ -474,16 +572,31 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("columnar", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("override_after_first_read", [False, True])  # type: ignore[misc]
 def test_lazy_beams_preserve_custom_decode_boundary(
-    monkeypatch: pytest.MonkeyPatch, override_after_first_read: bool
+    monkeypatch: pytest.MonkeyPatch, override_after_first_read: bool, columnar: bool
 ) -> None:
     from transformers import Qwen2TokenizerFast
 
     class Custom(Qwen2TokenizerFast):  # type: ignore[misc]
         pass
 
-    processor, call, request, result, _ = _case(begin=None, end=None)
+    processor, call, request, result, _ = _case(begin=None, end=None, max_tokens=2)
+    if columnar:
+        columns = BeamSequenceColumns(
+            2,
+            2,
+            np.asarray([[3, 4], [5, 20]], dtype="<i4").tobytes(),
+            np.asarray([-1.25, -2.5], dtype="<f4").tobytes(),
+            None,
+        )
+        result = BeamBatchResult(
+            BEAM_BATCH_PROTOCOL_VERSION,
+            request.batch_id,
+            BeamBatchOutput((BeamRequestOutput(0, request.batch_id, columns),)),
+            None,
+        )
     tokenizer = Custom(
         vocab={"<|endoftext|>": 0, "a": 1, "b": 2, "\u0120c": 3, "d": 4, "\u0120e": 5, "x": 20},
         merges=[],
