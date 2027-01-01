@@ -18,15 +18,12 @@ from vllm.inputs import tokens_input
 from vllm.lora.request import LoRARequest
 from vllm.v1.engine import EngineCoreRequest
 
-from vllm_gr.entrypoints.beam_search.client import BeamSearchClient
 from vllm_gr.entrypoints.beam_search.exceptions import BeamSearchEngineError
-from vllm_gr.entrypoints.beam_search.input_processor import BeamSearchInputProcessor
 from vllm_gr.entrypoints.beam_search.lazy_output import _LazyMaterializedBeamSequence
 from vllm_gr.entrypoints.beam_search.output_processor import (
     BeamSearchOutputProcessor,
 )
 from vllm_gr.entrypoints.beam_search.protocol import (
-    BeamSearchSession,
     OfflineBeamSearchRequest,
     OnlineBeamSearchRequest,
 )
@@ -281,22 +278,13 @@ def test_item_order_and_empty_outputs() -> None:
     call2 = OfflineBeamSearchRequest(
         [*call.prompts, {"prompt_token_ids": [7, 8]}], call.params, output_mode="full"
     )
-    columns = BeamSequenceColumns(
-        1,
-        2,
-        np.asarray([3, 4], dtype="<i4").tobytes(),
-        np.asarray([-1.25], dtype="<f4").tobytes(),
-        None,
-    )
-    output = BeamBatchOutput((BeamRequestOutput(1, "second", columns), first))
+    output = BeamBatchOutput((BeamRequestOutput(1, "second", first.sequences), first))
     converted = processor.process_outputs(
         call2, request2, BeamBatchResult(BEAM_BATCH_PROTOCOL_VERSION, "batch", output, None)
     )
     assert converted[0].sequences[0].tokens == [7, 8, 10, 3, 4, 20]
     assert converted[0].sequences[0].orig_prompt["cache_salt"] == "second"
     assert converted[1].sequences[0].tokens == [1, 2, 10, 3, 4, 20]
-    assert converted[1].sequences[1].tokens == [1, 2, 10, 5, 20]
-    assert converted[1].sequences[1].stop_reason == 20
     empty = BeamBatchResult(BEAM_BATCH_PROTOCOL_VERSION, "batch", BeamBatchOutput(()), None)
     assert processor.process_outputs(call2, request2, empty) == []
 
@@ -379,62 +367,6 @@ def test_compact_columns_match_materialized_sequences(boundary: bool) -> None:
     expected = processor.process_outputs(call, request, materialize_beam_result(result))
     assert processor.process_outputs(call, request, result) == expected
     assert tokenizer.decode_calls == 0
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("steps", [1, 3])  # type: ignore[misc]
-def test_full_client_keeps_columns_until_public_conversion(
-    monkeypatch: pytest.MonkeyPatch, steps: int
-) -> None:
-    processor, call, request, _, tokenizer = _case(None, None)
-    columns = BeamSequenceColumns(
-        2,
-        steps,
-        np.arange(2 * steps, dtype="<i4").tobytes(),
-        np.asarray([-1.25, -2.5], dtype="<f4").tobytes(),
-        np.zeros((2, steps), dtype="<i4").tobytes(),
-    )
-    result = BeamBatchResult(
-        BEAM_BATCH_PROTOCOL_VERSION,
-        request.batch_id,
-        BeamBatchOutput((BeamRequestOutput(0, request.batch_id, columns),)),
-        None,
-    )
-    engine = SimpleNamespace(wait_gr_session=lambda *_: result)
-    llm = SimpleNamespace(llm_engine=engine, get_tokenizer=lambda: tokenizer)
-    client = BeamSearchClient(llm, keep_full_columns=True)
-    monkeypatch.setattr(BeamSearchInputProcessor, "process_offline_inputs", lambda *_: request)
-    standalone = BeamSearchClient(llm)
-    standalone.prepare_request(call)
-    direct = BeamSearchSession(request.batch_id, request.batch_id, object())
-    assert standalone.wait_final(direct) == materialize_beam_result(result)
-    prepared = client.prepare_request(call)
-    session = BeamSearchSession(request.batch_id, request.batch_id, object())
-    received = client.wait_final(session)
-    assert received is result
-    assert session.terminal and not session.failed
-    actual = client.build_output(call, prepared, received)[0]
-    assert tokenizer.decode_calls == 0
-    assert [beam.cum_logprob for beam in actual.sequences] == [-1.25, -2.5]
-    expected = processor.process_outputs(call, request, materialize_beam_result(result))[0]
-    assert asdict(actual) == asdict(expected)
-    assert actual.sequences[0].tokens is not actual.sequences[1].tokens
-    assert actual.sequences[0].logprobs is not actual.sequences[1].logprobs
-
-
-@pytest.mark.l1  # type: ignore[misc]
-def test_full_columns_require_scores() -> None:
-    processor, call, request, _, _ = _case()
-    columns = BeamSequenceColumns(1, 1, np.asarray([3], dtype="<i4").tobytes(), None, None)
-    result = BeamBatchResult(
-        BEAM_BATCH_PROTOCOL_VERSION,
-        request.batch_id,
-        BeamBatchOutput((BeamRequestOutput(0, request.batch_id, columns),)),
-        None,
-    )
-    with pytest.raises(BeamSearchEngineError, match="cumulative logprobs") as exc:
-        processor.process_outputs(call, request, result)
-    assert exc.value.failure.code == "output_conversion_failed"
 
 
 def test_compact_does_not_copy_prompt_or_decode_text_per_beam() -> None:

@@ -15,6 +15,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.registry import register_backend
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from ..ops import use_offline_prefill
 from .metadata import AscendAttentionMetadata, AscendMetadataBuilder, BeamDecodeMetadata
 
 if TYPE_CHECKING:
@@ -95,10 +96,6 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("Ascend V2 does not support quantized attention outputs")
         if isinstance(attn_metadata, BeamDecodeMetadata):
-            if attn_metadata.direct_writer is not None:
-                return attn_metadata.direct_writer(
-                    self, layer, query, key, value, kv_cache, attn_metadata, output
-                )
             from ..ops.xllm import xattention
 
             suffix_k, suffix_v = attn_metadata.suffix_caches[layer.layer_name]
@@ -134,6 +131,7 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
             if metadata.slot_mapping is None:
                 raise ValueError("Paged Ascend attention requires a slot mapping")
             key_cache, value_cache = kv_cache.unbind(0)
+            written = False
             owner = getattr(metadata.graph_prefill, "zero_cache", None)
             if owner is not None:
                 from ..ops.triton.zero_page import write_live_rows
@@ -146,7 +144,17 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
                     metadata.slot_mapping,
                     owner.num_blocks,
                 )
-            else:
+                written = True
+            elif (
+                use_offline_prefill.get()
+                and metadata.graph_prefill is not None
+                and metadata.graph_prefill.layout == "TND"
+                and key.device.type == "npu"
+            ):
+                from ..ops.triton.paged_scatter import scatter_runs
+
+                written = scatter_runs(key, value, key_cache, value_cache, metadata.slot_mapping)
+            if not written:
                 torch_npu.npu_scatter_pa_kv_cache(
                     key=key.contiguous(),
                     value=value.contiguous(),

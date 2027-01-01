@@ -15,7 +15,9 @@ import numpy as np
 import torch
 
 from ..attention.kv_cache import PagedKVCache
+from ..graph import SelectedRows
 from ..graph.user_kv import AscendUserKVPrefill, supports_repeat_source
+from ..models import is_qwen2_causal_lm
 from .input_batch import (
     HostVector,
     RequestState,
@@ -116,12 +118,15 @@ class AscendModelRunner:
         stage_adapter: StageAdapter | None = None,
         beam_provider: ConstraintProvider | None = None,
         unquantized_moe: bool | None = None,
+        offline_prefill: bool = False,
     ) -> None:
         self.vllm_config = vllm_config
         self.device = device
         self.stage_adapter = stage_adapter
         self.beam_provider = beam_provider
         self.unquantized_moe = unquantized_moe
+        self.offline_prefill = offline_prefill
+        self.offline_gmm = False
         self._replay_error = beam_provider.replay_error if beam_provider else RuntimeError
         self.model: Module | None = None
         self.model_memory_usage = 0
@@ -143,12 +148,12 @@ class AscendModelRunner:
 
     def _validate_model(self) -> None:
         config = self.vllm_config.model_config
-        if (
+        if config.quantization is not None or (
             config.hf_config.model_type not in ("qwen3", "qwen3_moe")
-            or config.quantization is not None
+            and not is_qwen2_causal_lm(config)
         ):
             raise NotImplementedError(
-                "Ascend V2 currently supports unquantized Qwen3 Dense and MoE models"
+                "Ascend V2 supports unquantized Qwen2ForCausalLM, Qwen3 Dense and Qwen3 MoE"
             )
         if config.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("Ascend V2 requires an FP16 or BF16 model")
@@ -209,6 +214,10 @@ class AscendModelRunner:
                 process_weights_after_loading(model, model_config, target_device)
                 gc.collect()
                 torch.npu.empty_cache()
+                if self.offline_prefill:
+                    from ..ops.long_gemm import configure_projection
+
+                    self.offline_gmm = configure_projection(model)
                 self.model = model.eval()
         finally:
             # Construction registers layers even if loading fails before self.model is set.
@@ -329,9 +338,9 @@ class AscendModelRunner:
             # Projection plans are qualified against real weights at capture.
             if not (
                 qualified
+                or getattr(graphs, "last_row_ready", False)
                 or options.get("enable_static_kernel")
                 or options.get("enable_super_kernel")
-                or options.get("enable_bsnd_last_row")
             ):
                 signature = _weight_storage_signature(self.model)
             if signature is None:
@@ -560,15 +569,8 @@ class AscendModelRunner:
                     require_full_decode=require_full_decode,
                     logits_indices=logits_indices,
                 )
-                # Only the exact single-prompt BSND graph has already selected
-                # the requested row. An ordinary graph still returns all rows.
-                if (
-                    hidden is not None
-                    and logits_indices == (1023,)
-                    and len(input_ids) == 1024
-                    and hidden.shape == (1, 2048)
-                ):
-                    indices = None
+                if isinstance(hidden, SelectedRows):
+                    hidden, indices = hidden.hidden, None
             if hidden is None:
                 if user_kv_prefill is not None:
                     raise self._replay_error("user_kv requires a live exact TND Prefill graph")

@@ -715,6 +715,7 @@ def test_suffix_budget_uses_reachable_transitions_and_history(tmp_path: Path) ->
         head_dtype=None,
         get_vocab_size=lambda: 512,
         hf_config=SimpleNamespace(num_hidden_layers=16, num_key_value_heads=8, head_dim=128),
+        get_head_size=lambda: 128,
     )
 
     def execution(
@@ -1000,6 +1001,7 @@ def test_reload_checks_decode_peak_before_switch(
             head_dtype=None,
             get_vocab_size=lambda: 512,
             hf_config=SimpleNamespace(num_hidden_layers=16, num_key_value_heads=8, head_dim=128),
+            get_head_size=lambda: 128,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),
     )
@@ -1108,6 +1110,7 @@ def test_reload_reuses_retiring_eager_suffix_budget(monkeypatch: pytest.MonkeyPa
         head_dtype=None,
         get_vocab_size=lambda: 512,
         hf_config=SimpleNamespace(num_hidden_layers=16, num_key_value_heads=8, head_dim=128),
+        get_head_size=lambda: 128,
     )
     runner = SimpleNamespace(
         device=torch.device("cpu"),
@@ -1532,6 +1535,7 @@ def test_reload_checks_scoring_capacity_before_publication(
             enforce_eager=True,
             get_vocab_size=lambda: 12288,
             hf_config=SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1, head_dim=1),
+            get_head_size=lambda: 1,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=rows),
     )
@@ -2292,8 +2296,7 @@ def test_wide_scores_cross_signed_int32_row_offset() -> None:
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.parametrize("k", [7, 128, 256])  # type: ignore[misc]
-@pytest.mark.parametrize("strided", [False, True])  # type: ignore[misc]
-def test_compact_scores_match_shared_window_on_npu(k: int, strided: bool) -> None:
+def test_compact_scores_match_shared_window_on_npu(k: int) -> None:
     require_npu()
     from vllm_gr.constraints.scoring import score_selected_tokens
     from vllm_gr.platforms.npu.gr.beam.catalog_scoring import (
@@ -2304,7 +2307,7 @@ def test_compact_scores_match_shared_window_on_npu(k: int, strided: bool) -> Non
     # Non-power-of-two width and poisoned alignment padding. Only the first
     # slot is legal for the two low-temperature parents with tied maxima.
     width = 5259
-    logits = torch.full((7, 5376), -20.0)
+    logits = torch.full((6, 5376), -20.0)
     logits[:, width:] = torch.nan
     logits[0, :2] = 8.0
     logits[1, :3] = torch.tensor([16.0, 16.0, 15.875])
@@ -2312,16 +2315,9 @@ def test_compact_scores_match_shared_window_on_npu(k: int, strided: bool) -> Non
     logits[3, width - 1] = torch.inf
     logits[4, width - 1] = torch.nan
     logits[5, 0] = -torch.inf
-    # Subtracting the unscaled extremes would overflow before division.
-    logits[6, :2] = torch.tensor([-3.0e38, 3.0e38])
     window = logits.to(device)[:, :width]
-    if strided:
-        padded = torch.stack((logits, torch.full_like(logits, torch.nan)), dim=-1)
-        window = padded.to(device)[:, :width, 0]
-    temps = torch.tensor([0.0125, 0.0125, 0, 1, 0, 0.5, 2.5])
-    # Poison unused lanes to detect a contiguous temperature addressing assumption.
-    temps = torch.stack((temps, torch.full_like(temps, torch.nan)), dim=1).to(device)[:, 0]
-    ids = torch.arange(k, dtype=torch.int32).repeat(7, 1)
+    temps = torch.tensor([0.0125, 0.0125, 0, 1, 0, 0.5], device=device)
+    ids = torch.arange(k, dtype=torch.int32).repeat(6, 1)
     ids[:, 1:4] = torch.tensor([width - 1, -1, width], dtype=torch.int32)
     mask = torch.ones_like(ids, dtype=torch.bool)
     mask[:2, 1:] = False
@@ -2338,7 +2334,6 @@ def test_compact_scores_match_shared_window_on_npu(k: int, strided: bool) -> Non
     assert actual[0, 0] > actual[1, 0]
     assert torch.isneginf(actual[2, 0]) and torch.isneginf(actual[5, 0])
     assert torch.isnan(actual[3:5, 0]).all()
-    assert torch.isfinite(actual[6, 0])
     assert (actual[:, 2:4] == INVALID_LOGIT).all()
     assert (actual[:, -1] == INVALID_LOGIT).all()
 

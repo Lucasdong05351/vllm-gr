@@ -349,6 +349,33 @@ adds the resolved device memory target, Beam workspace capacity, reserved
 memory, and graph capture plan to the native startup-plan fingerprint.
 See [Resolved plan](../design/feature/ascend_kv_startup_plan.md#resolved-plan).
 
+### Last-row BSND Prefill on Ascend 950
+
+For offline, table-constrained Beam Search on Ascend 950 (A5), the engine
+can capture a second BSND graph that computes the final attention output
+projection, feed-forward network and normalization for the last row only.
+All attention layers still process the full prompt and populate the Decode KV
+cache. The boolean `additional_config.ascend_gr.enable_bsnd_last_row` defaults
+to `false`. To opt in, add these settings to a compatible configuration:
+
+```yaml
+enable_prefix_caching: false
+additional_config:
+  ascend_gr:
+    enable_bsnd_last_row: true
+gr:
+  prefill_graph_enabled: true
+  npu_bsnd_capture_specs: "1024,1"
+```
+
+Include 1,024 in the Prefill token buckets and 1 in the Beam batch sizes.
+The validated workload uses a single-rank BF16 Qwen3 decoder with 28 layers,
+hidden size 2,048, maximum Beam width 128 and three decision stages. Prefix
+caching, User-history KV, LoRA, speculative decoding, Static Kernel and
+SuperKernel must be off. Only a complete, single 1,024-token prompt requesting
+the final logits row can use the extra graph. Other requests retain the normal
+[Prefill dispatch](../design/feature/npu_prefill_bsnd.md#last-row-projection).
+
 ### xLLM fixed-width Beam decision
 
 Ascend Beam Decode always uses xLLM XAttention. After the forward pass,
@@ -371,63 +398,6 @@ W = 16 and enough buffer space, xLLM can select intermediate beams while
 the standard decision selects the final results. Exact score ties can
 change which beams survive. See [KV reorder](../design/feature/npu_decode_execution.md#kv-reorder)
 for the operator sequence.
-
-### Optional OneRec path on Ascend 950
-
-The offline path targets a single BF16 Qwen3 OneRec-1.7B request on one
-Ascend 950. It uses a 1,024-token cold Prefill including the SID begin token,
-three generated SID tokens, width 128 at every stage and 128 full results.
-The first two stages can rank legal IDs directly. Scoring still normalizes
-over the full unpadded stage vocabulary.
-
-Build the optional operators from a writable checkout with the same CANN,
-PyTorch and torch-npu environment as the worker. The package includes the
-sources. Rebuild locally after changing the runtime or upgrading the package.
-
-```bash
-bash vllm_gr/platforms/npu/gr/beam/rank_950/build.sh
-bash vllm_ascend_native/ops/attention_950/native/build.sh
-export VLLM_ENABLE_V1_MULTIPROCESSING=0
-export VLLM_PLUGINS=vllm_gr,vllm_gr_ascend
-```
-
-Use the [catalog Beam example](../../examples/offline_inference/beam_search/README.md)
-with the platform constraint backend, stage LM head, xLLM Beam decision,
-fixed Beam and candidate widths of 128, Decode graphs and a single visible
-device. Disable prefix caching and chunked Prefill. Enable Prefill graphs
-with `gr.npu_bsnd_capture_specs` including `1024,1`. Pass
-`additional_config={"ascend_gr": {"enable_bsnd_last_row": True}}` to
-`GRLLM` at construction. This Boolean defaults to false. It requests
-a separate capture for just the final row after the last attention.
-Capture checks the final hidden state against the full graph before use.
-The setting remains in effect for the engine lifetime.
-
-For the additional optimizations, wrap the existing offline call with
-the following context manager. Use zero temperature and the usual SID
-boundary tokens, including both boundaries in the public five-token budget.
-
-```python
-from vllm_gr.platforms.npu.gr.beam.enable_950 import enable_950
-
-with enable_950(llm, enabled=True) as session:
-    outputs = session.beam_search(prompts, params, output_mode="full")
-    counters = session.stats()
-    if not session.active:
-        print(session.reason)
-```
-
-The context checks the catalog layout, including one trie and compact stage
-sizes of 5,939, 4,723 and 3,518. It reuses immutable position and length
-tensors only after the previous request completes. It also selects a separate
-Decode graph with direct attention output and first-slot KV reordering.
-Use one thread, one stream and a drained in-process engine. Do not reload
-weights, replace the catalog or call the original engine inside the context.
-
-Missing libraries or unsuitable settings leave the existing engine paths
-in place. An incompatible request deactivates the context for the remaining
-calls. Errors after dispatch propagate without retry. Exit restores the
-original Decode bank. The engine retains the cached graph until teardown.
-Use `session.stats()` to distinguish dispatches from eligibility.
 
 ### Full-vocabulary generation
 
@@ -485,6 +455,8 @@ always leaves at least one query token. Any uncovered tail is computed as part
 of the request.
 Use `populate` to publish a version after success and `reuse` to resolve it by
 namespace, native cache salt, and user. A miss can recompute from the prompt.
+A `reuse` hit without an exact warm TND capture can use an exact cold capture when
+the scheduling budget and KV capacity allow it to retain the resident pages.
 Idle histories may be evicted under cache limits or allocator pressure. A successful
 prefix-cache reset clears the directory. Busy or failed resets retain published pages.
 

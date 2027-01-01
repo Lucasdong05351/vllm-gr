@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -42,7 +41,6 @@ class BeamDecodeMetadata(AttentionMetadata):
     slot_mapping: None = None
     step_tensor: torch.Tensor | None = None
     beam_slots: torch.Tensor | None = None
-    direct_writer: Callable[..., torch.Tensor] | None = None
 
 
 def create_causal_mask(device: torch.device) -> torch.Tensor:

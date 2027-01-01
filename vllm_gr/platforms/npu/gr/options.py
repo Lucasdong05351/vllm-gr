@@ -28,6 +28,19 @@ def read_execution_options(config):
     return options
 
 
+def use_bsnd_last_row(gr, options, *, constrained, offline) -> bool:
+    """Admit only the offline Beam workload validated for this projection."""
+    return bool(
+        options.get("enable_bsnd_last_row")
+        and constrained
+        and offline
+        and not gr.user_kv.enabled
+        and gr.deployment.prefix_policy == "off"
+        and gr.beam_max_width == 128
+        and gr.beam_max_decode_steps == 3
+    )
+
+
 def validate_constraint_backend(*, device, dtype, max_top_k):
     if device.type != "npu" or dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("Ascend constraints require NPU FP16/BF16")

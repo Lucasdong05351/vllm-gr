@@ -142,23 +142,19 @@ def _submission_failure(exc: Exception) -> BeamBatchFailure:
 class BeamSearchClient:
     """Offline A2 adapter. A3 supplies the EngineCore transport methods."""
 
-    def __init__(self, llm: Any, *, keep_full_columns: bool = False) -> None:
+    def __init__(self, llm: Any) -> None:
         self.llm = llm
         self.engine = llm.llm_engine
-        # Standalone full-result clients may read sequence rows in wait_final.
-        self._keep_full_columns = keep_full_columns
-        self._column_batch_id: str | None = None
         self._boundary_tokens: tuple[str, tuple[int | None, int | None]] | None = None
         self._original_prompt_token_ids: tuple[tuple[int, ...], ...] | None = None
+        self._compact_batch_id: str | None = None
 
     def prepare_request(self, call: OfflineBeamSearchRequest) -> BeamBatchRequest:
         processor = BeamSearchInputProcessor(self.engine)
         request = processor.process_offline_inputs(self.llm, call)
         self._boundary_tokens = (request.batch_id, processor.boundary_token_ids)
         self._original_prompt_token_ids = processor.original_prompt_token_ids
-        self._column_batch_id = (
-            request.batch_id if call.output_mode == "compact" or self._keep_full_columns else None
-        )
+        self._compact_batch_id = request.batch_id if call.output_mode == "compact" else None
         return request
 
     def submit_once(self, request: BeamBatchRequest) -> BeamSearchSession:
@@ -195,8 +191,8 @@ class BeamSearchClient:
                 raise TypeError("EngineCore returned a non-BeamBatchResult terminal value")
             session.terminal = True
             session.failed = result.failure is not None
-            if session.batch_id == self._column_batch_id:
-                # Both offline converters consume validated columns directly.
+            if session.batch_id == self._compact_batch_id:
+                # The compact converter consumes validated columns directly.
                 return result
             return materialize_beam_result(result)
         except EngineDeadError:

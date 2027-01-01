@@ -6,8 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import torch
@@ -36,9 +35,6 @@ from vllm_gr.platforms.npu.gr.options import MAX_CONSTRAINED_TOP_K
 
 from .projection import StageProjection, StageVocabulary
 from .routing import select_compact_rows
-
-if TYPE_CHECKING:
-    from .rank_950.rank_ops import RankPlan
 
 ConstraintOp = Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
@@ -209,7 +205,6 @@ class AscendConstraintBackend:
             Callable[[], tuple[ConstraintStageVocabulary | None, int]] | None
         ) = build_stage_vocab
         self._stage_vocab: ConstraintStageVocabulary | None = None
-        self._rank_plan: RankPlan | None = None
         self._stage_projection: StageProjection | None = None
         self._info = ConstraintBackendInfo(
             table_metadata=table.metadata,
@@ -299,27 +294,8 @@ class AscendConstraintBackend:
             return vocab
         return None
 
-    def configure_rank_only(self, kind: str | None) -> str | None:
-        """Install a rank plan on a drained backend or retain the native path."""
-        if kind is None:
-            self._rank_plan = None
-            return None
-        if self.state is not BackendState.READY:
-            return "not_ready"
-        if self._rank_plan is not None:
-            raise RuntimeError("Rank-only selection is already active")
-        from .rank_950.rank_ops import RankPlan
-
-        self._rank_plan, reason = RankPlan.prepare(self, kind)
-        return reason
-
     def _invoke(
-        self,
-        logits: torch.Tensor,
-        metadata: ConstraintMetadata,
-        root: int,
-        *,
-        unit_scorer: ConstraintOp | None = None,
+        self, logits: torch.Tensor, metadata: ConstraintMetadata, root: int
     ) -> ConstraintOutput:
         if self._op is None or self._rank_temperature is None:
             raise RuntimeError("Ascend constraint backend is closed")
@@ -327,12 +303,8 @@ class AscendConstraintBackend:
         stage_vocab = self._active_stage_vocab(logits)
         prefix = metadata.prefix_token_ids
         op_tables = tables
-        plan = self._rank_plan
-        if plan is not None and not plan.accepts(self, logits, metadata, root):
-            plan = None
         if stage_vocab is not None:
-            if plan is None or metadata.current_step != 0:
-                prefix = stage_vocab.local_prefixes(prefix, metadata.current_step)
+            prefix = stage_vocab.local_prefixes(prefix, metadata.current_step)
             op_tables = stage_vocab.trie_tables[root]
         # xLLM replaces any slot below -3e38 with the level's first ID.
         # A positive temperature preserves order but can overflow in either
@@ -352,10 +324,7 @@ class AscendConstraintBackend:
             self.info.table_metadata.max_prefix1_degree,
             self.info.table_metadata.max_prefix2_degree,
         )
-        if plan is None:
-            token_ids, logprobs = self._op(op_logits, *args)
-        else:
-            token_ids = plan.select(op_logits, prefix, metadata.current_step)
+        token_ids, logprobs = self._op(op_logits, *args)
         del op_logits
         if logits.device.type == "npu":
             from vllm_gr.platforms.npu.gr.beam.catalog_mask import canonical_valid_mask
@@ -379,19 +348,7 @@ class AscendConstraintBackend:
             mask = (
                 torch.arange(metadata.top_k, device=logits.device)[None, :] < counts[:, None]
             ).contiguous()
-        if plan is None:
-            build_constraint_output(token_ids, logprobs, mask, logits=logits, top_k=metadata.top_k)
-        elif (
-            token_ids.shape != (logits.shape[0], metadata.top_k)
-            or token_ids.dtype != torch.int32
-            or token_ids.device != logits.device
-            or not token_ids.is_contiguous()
-            or mask.shape != token_ids.shape
-            or mask.dtype != torch.bool
-            or mask.device != logits.device
-            or not mask.is_contiguous()
-        ):
-            raise RuntimeError("Invalid rank-only result or canonical mask")
+        build_constraint_output(token_ids, logprobs, mask, logits=logits, top_k=metadata.top_k)
         if logits.dtype == torch.float32:
             # Halving preserves the entire negative tail but can tie subnormals.
             # A second ordering preserves the upper range and ties only the tail.
@@ -424,14 +381,9 @@ class AscendConstraintBackend:
             if window.shape[1] > MAX_WINDOW and window.stride(1) == 1:
                 scorer = score_wide_candidates
             elif stage_vocab is not None and 0 < window.shape[1] <= MAX_WINDOW:
-                if unit_scorer is None:
-                    token_ids, scores = score_compact_candidates(
-                        window, token_ids, mask, metadata.temperatures, stage_ids
-                    )
-                else:
-                    token_ids, scores = unit_scorer(
-                        self, metadata, window, token_ids, mask, stage_ids
-                    )
+                token_ids, scores = score_compact_candidates(
+                    window, token_ids, mask, metadata.temperatures, stage_ids
+                )
                 return ConstraintOutput(token_ids, scores, mask)
         scores = scorer(window, token_ids, mask, metadata.temperatures)
         if stage_vocab is not None:
@@ -439,12 +391,7 @@ class AscendConstraintBackend:
         return ConstraintOutput(token_ids, scores, mask)
 
     def _select_rows(
-        self,
-        logits: torch.Tensor,
-        metadata: ConstraintMetadata,
-        roots: tuple[int, ...],
-        *,
-        unit_scorer: ConstraintOp | None = None,
+        self, logits: torch.Tensor, metadata: ConstraintMetadata, roots: tuple[int, ...]
     ) -> ConstraintOutput:
         parts = []
         start = 0
@@ -461,12 +408,7 @@ class AscendConstraintBackend:
                 else temperatures[start:stop],
                 trie_ids=None,
             )
-            if unit_scorer is None:
-                parts.append(self._invoke(logits[start:stop], part, roots[start]))
-            else:
-                parts.append(
-                    self._invoke(logits[start:stop], part, roots[start], unit_scorer=unit_scorer)
-                )
+            parts.append(self._invoke(logits[start:stop], part, roots[start]))
             start = stop
         if len(parts) == 1:
             return parts[0]
@@ -477,12 +419,7 @@ class AscendConstraintBackend:
         )
 
     def select_for_rows(
-        self,
-        logits: torch.Tensor,
-        metadata: ConstraintMetadata,
-        trie_ids: tuple[int, ...],
-        *,
-        unit_scorer: ConstraintOp | None = None,
+        self, logits: torch.Tensor, metadata: ConstraintMetadata, trie_ids: tuple[int, ...]
     ) -> ConstraintOutput:
         """Route immutable host root IDs in request-major physical row order."""
         if self.state is not BackendState.READY:
@@ -505,11 +442,7 @@ class AscendConstraintBackend:
         )
         if stage_vocab is None:
             return self._select_rows(logits, unrooted, trie_ids)
-        if unit_scorer is None:
-            return select_compact_rows(logits, unrooted, trie_ids, self._select_rows)
-        return select_compact_rows(
-            logits, unrooted, trie_ids, partial(self._select_rows, unit_scorer=unit_scorer)
-        )
+        return select_compact_rows(logits, unrooted, trie_ids, self._select_rows)
 
     def _select_checked(
         self, logits: torch.Tensor, metadata: ConstraintMetadata
@@ -553,7 +486,6 @@ class AscendConstraintBackend:
         if self._stage_projection is not None:
             self._stage_projection.close()
             self._stage_projection = None
-        self._rank_plan = None
         self._root_tables = ()
         self._rank_temperature = None
         self._build_stage_vocab = None

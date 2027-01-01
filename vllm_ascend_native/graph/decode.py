@@ -57,7 +57,7 @@ class DecodeGraphMixin:
 
         def _capture(self, entry, metadata): ...
 
-    def _capture_decode(self, batch, width, *, direct_writer=None):
+    def _capture_decode(self, batch, width):
         cache = self.runner.kv_cache
         assert cache is not None
         rows = batch * width
@@ -76,13 +76,7 @@ class DecodeGraphMixin:
             warmup_first_slot_reorder(bank)
         slots = torch.arange(batch, dtype=torch.int32, device=self.device)
         metadata = BeamDecodeMetadata(
-            table,
-            lengths,
-            bank.caches,
-            0,
-            step_tensor=step,
-            beam_slots=slots,
-            direct_writer=direct_writer,
+            table, lengths, bank.caches, 0, step_tensor=step, beam_slots=slots
         )
         entry = DecodeGraph(
             torch.zeros(rows, dtype=torch.long, device=self.device),
@@ -91,11 +85,7 @@ class DecodeGraphMixin:
             bank,
         )
         self.decode[(batch, width)] = entry
-        try:
-            self._capture(entry, metadata)
-        finally:
-            # This callback belongs only to warmup and capture, never to eager Decode.
-            metadata.direct_writer = None
+        self._capture(entry, metadata)
 
     def decode_bank(self, batch, width, steps):
         entry = self.decode.get((batch, width))

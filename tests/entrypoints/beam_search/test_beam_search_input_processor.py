@@ -10,7 +10,6 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import msgspec
-import numpy as np
 import pytest
 import torch
 from vllm.exceptions import VLLMValidationError
@@ -38,7 +37,6 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchOutput,
     BeamBatchRequest,
     BeamBatchResult,
-    BeamContractError,
     BeamOutputSequence,
     BeamRequestOutput,
 )
@@ -87,6 +85,7 @@ def _make_engine(
             max_model_len=32,
             is_encoder_decoder=False,
             hf_config=SimpleNamespace(num_key_value_heads=8, head_dim=128),
+            get_head_size=lambda: 128,
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32, async_scheduling=True),
         watermark_config=None,
@@ -1246,27 +1245,6 @@ def test_constraint_table_rejects_explicit_catalog_strategy() -> None:
 
 
 pytestmark = pytest.mark.cpu_test
-
-
-@pytest.mark.l1  # type: ignore[misc]
-def test_begin_token_is_packed_without_modifying_the_prompt() -> None:
-    tokens = [np.int64(7), 0, 2**63 - 1]
-    request: Any = SimpleNamespace(prompt_embeds=None, prompt_token_ids=tokens)
-    assert input_module._prepare_prompt(request, 3) is tokens
-    packed = request.prompt_token_ids
-    assert packed.dtype == np.int64 and packed.flags.c_contiguous
-    assert tokens == [7, 0, 2**63 - 1]
-    tokens[0] = 9
-    assert packed.tolist() == [7, 0, 2**63 - 1, 3]
-
-
-@pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("tokens", [[], [1.5], ["1"], [2**63], [-(2**63) - 1]])  # type: ignore[misc]
-def test_begin_token_does_not_mask_invalid_prompt_tokens(tokens: list[Any]) -> None:
-    request: Any = SimpleNamespace(prompt_embeds=None, prompt_token_ids=tokens)
-    with pytest.raises(BeamContractError, match="prompt_token_ids"):
-        input_module._prepare_prompt(request, 3)
-    assert request.prompt_token_ids is tokens
 
 
 @pytest.mark.l1  # type: ignore[misc]

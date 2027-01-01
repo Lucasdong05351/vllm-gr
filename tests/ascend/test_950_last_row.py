@@ -81,22 +81,101 @@ def test_unmatched_fragment_does_not_narrow(reason: str) -> None:
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "actual,ok", [(0.0, True), (-0.0, False), (1.0, False), (float("nan"), False)]
+    "mode", ["last", "first", "stale", "constant", "signed_zero", "nan", "small_vocab"]
 )
-def test_qualification_snapshots_shared_storage_and_compares_bits(actual: float, ok: bool) -> None:
-    shared = torch.zeros((1, 2048), dtype=torch.bfloat16)
-    full = SimpleNamespace(output=shared.expand(1024, -1), graph=Mock())
-    compact = SimpleNamespace(
-        output=shared,
-        graph=Mock(),
-        last_row=row.LastRowCapture((), attention_calls=28, narrowed=True),
+def test_qualification_uses_two_distinguishable_rows_and_compares_bits(mode: str) -> None:
+    vocab = 2 if mode == "small_vocab" else 17
+    storage = torch.zeros((1024, 2048), dtype=torch.bfloat16)
+    plan = row.LastRowCapture((), attention_calls=28, narrowed=True)
+    seen: list[torch.Tensor] = []
+
+    def entry(output: torch.Tensor) -> Any:
+        return SimpleNamespace(
+            output=output,
+            graph=Mock(),
+            ids=torch.zeros(1024, dtype=torch.long),
+            positions=torch.zeros(1024, dtype=torch.long),
+        )
+
+    full, compact = entry(storage), entry(storage[-1:])
+    compact.last_row = plan
+    pointers = [(e.ids.data_ptr(), e.positions.data_ptr()) for e in (full, compact)]
+
+    def reference() -> None:
+        for e, ptrs in zip((full, compact), pointers, strict=True):
+            assert (e.ids.data_ptr(), e.positions.data_ptr()) == ptrs
+            assert torch.equal(e.positions, torch.arange(1024))
+            assert torch.equal(e.ids, full.ids)
+        assert 0 <= full.ids.min() < full.ids.max() < vocab
+        seen.append(full.ids.clone())
+        storage[:, 0].copy_(full.ids)
+        storage[-1, 1] = 0.0
+        if mode == "constant":
+            storage[-1, 0] = 7
+
+    def candidate() -> None:
+        # The graphs share the last output row. Capture the reference before
+        # this write or an incorrect replay would compare against itself.
+        ids = seen[0] if mode == "stale" else compact.ids
+        compact.output[0, 0] = 7 if mode == "constant" else ids[0 if mode == "first" else -1]
+        if mode == "signed_zero":
+            compact.output[0, 1] = -0.0
+        if mode == "nan":
+            compact.output[0, 1] = float("nan")
+
+    full.graph.replay.side_effect = reference
+    compact.graph.replay.side_effect = candidate
+    assert row.qualify_last_row(full, compact, vocab) is (mode == "last")
+    assert plan.ready is (mode == "last")
+    if mode in ("last", "stale", "constant"):
+        assert len(seen) == 2
+        assert torch.equal(seen[0][:-1], seen[1][:-1])
+        assert seen[0][-1] != seen[1][-1]
+    if mode == "small_vocab":
+        assert not seen
+    if mode == "last":
+        assert plan.qualified == 2
+        plan.matched = False
+        assert not row.qualify_last_row(full, compact, vocab) and not plan.ready
+
+
+def test_option_is_a_strict_opt_in_for_the_offline_workload() -> None:
+    from vllm_gr.platforms.npu.gr.options import (
+        read_execution_options,
+        use_bsnd_last_row,
     )
-    compact.graph.replay.side_effect = lambda: shared.fill_(actual)
-    assert row.qualify_last_row(full, compact) is ok
-    compact.last_row.matched = False
-    assert not row.qualify_last_row(full, compact)
-    full.graph.replay.assert_called_once()
-    compact.graph.replay.assert_called_once()
+
+    config = SimpleNamespace(additional_config={})
+    gr = SimpleNamespace(
+        deployment=SimpleNamespace(prefix_policy="off"),
+        user_kv=SimpleNamespace(enabled=False),
+        beam_max_width=128,
+        beam_max_decode_steps=3,
+    )
+
+    def admit(*, constrained: bool = True, offline: bool = True) -> bool:
+        return use_bsnd_last_row(
+            gr, read_execution_options(config), constrained=constrained, offline=offline
+        )
+
+    assert not admit()
+    options: dict[str, Any] = {"enable_bsnd_last_row": False}
+    config.additional_config["ascend_gr"] = options
+    assert not admit()
+    for invalid in (None, 0, 1, "true"):
+        options["enable_bsnd_last_row"] = invalid
+        with pytest.raises(ValueError, match="must be a boolean"):
+            admit()
+    options["enable_bsnd_last_row"] = True
+    assert admit() and not admit(offline=False) and not admit(constrained=False)
+    for owner, field, value in (
+        (gr, "beam_max_width", 64),
+        (gr, "beam_max_decode_steps", 2),
+        (gr.user_kv, "enabled", True),
+        (gr.deployment, "prefix_policy", "on"),
+    ):
+        with patch.object(owner, field, value):
+            assert not admit()
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -120,6 +199,23 @@ def test_unsupported_configuration_skips_model_and_device(field: str, value: Any
     )
     setattr(config, field, value)
     assert row.plan_last_row(SimpleNamespace(vllm_config=config)) is None
+
+
+def test_unsupported_soc_never_inspects_model() -> None:
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+            parallel_config=SimpleNamespace(world_size=1),
+            model_config=SimpleNamespace(dtype=torch.bfloat16, quantization=None),
+            lora_config=None,
+            speculative_config=None,
+        ),
+        get_model=Mock(),
+    )
+    with patch.object(torch, "npu", create=True) as npu:
+        npu.get_soc_version.return_value = 220
+        assert row.plan_last_row(runner) is None
+    runner.get_model.assert_not_called()
 
 
 def _request(n: int) -> tuple[Any, Any, Any]:
@@ -163,7 +259,9 @@ def manager() -> Any:
 
     runner: Any = AscendModelRunner(
         SimpleNamespace(
-            model_config=SimpleNamespace(max_model_len=2048, dtype=torch.bfloat16),
+            model_config=SimpleNamespace(
+                max_model_len=2048, dtype=torch.bfloat16, get_vocab_size=lambda: 257
+            ),
             scheduler_config=SimpleNamespace(max_num_batched_tokens=2048),
         ),
         torch.device("cpu"),
@@ -194,6 +292,7 @@ def manager() -> Any:
         user_kv_max_blocks=0,
         prefix_caching=False,
         piecewise_supported=lambda: False,
+        bsnd_last_row=True,
     )
     m: Any = AscendGraphManager(runner, settings, {"enable_bsnd_last_row": True}, constrained=True)
     runner.graph_manager = m
@@ -207,7 +306,14 @@ def manager() -> Any:
 
     m._capture = capture
     m._capture_prefill(*row.BSND_KEY)
-    m._capture_prefill(*row.BSND_KEY, last_row=row.LastRowCapture((), 28, narrowed=True))
+    with patch(
+        "vllm_ascend_native.graph.prefill.plan_last_row",
+        return_value=row.LastRowCapture((), 28, narrowed=True),
+    ):
+        m._capture_last_row()
+    assert m.last_row_ready
+    for entry in m.prefill.values():
+        entry.graph.replay.reset_mock()
     return m
 
 
@@ -218,17 +324,19 @@ def test_capture_is_disabled_by_default_and_for_other_settings(manager: Any) -> 
     assert not default.last_row_enabled
     assert "bsnd_last_row" not in default.startup_plan_factors()
     assert manager.startup_plan_factors()["bsnd_last_row"] is True
-    online = constructor(runner, replace(settings, offline=False), options, constrained=True)
+    online = constructor(runner, replace(settings, bsnd_last_row=False), options, constrained=True)
     assert "bsnd_last_row" not in online.startup_plan_factors()
     assert "bsnd_last_row_ready" not in default.status()
-    assert not constructor(runner, settings, options, constrained=False).last_row_enabled
     assert manager.last_row_enabled
     for key in ("enable_static_kernel", "enable_super_kernel"):
         other = constructor(runner, settings, {**options, key: True}, constrained=True)
         assert not other.last_row_enabled
-    for field, value in (("steps", 1), ("width", 64), ("offline", False), ("user_kv", True)):
-        other = constructor(runner, replace(settings, **{field: value}), options, constrained=True)
-        assert not other.last_row_enabled
+    tnd = constructor(runner, replace(settings, bsnd_specs=""), options, constrained=False)
+    assert not tnd.last_row_enabled
+    assert "bsnd_last_row" not in tnd.startup_plan_factors()
+    runner.offline_prefill = runner.offline_gmm = True
+    assert tnd.startup_plan_factors()["offline_prefill"] == "a2_tnd_v2"
+    assert tnd.startup_plan_factors()["offline_gmm"] is True
 
 
 def test_mixed_replay_and_full_indexing(manager: Any) -> None:
@@ -245,6 +353,55 @@ def test_mixed_replay_and_full_indexing(manager: Any) -> None:
     status = manager.status()
     assert status["prefill_shapes"] == [row.BSND_KEY]
     assert status["bsnd_last_row_ready"] and status["bsnd_last_row_replays"] == 1
+    assert status["bsnd_last_row_qualified"] == 2
+
+
+def test_capture_keeps_tnd_and_last_row_contexts_separate(manager: Any) -> None:
+    from vllm_ascend_native.ops import use_offline_prefill
+
+    runner = manager.runner
+    runner.offline_prefill = True
+    runner.vllm_config.compilation_config = SimpleNamespace()
+    manager.capture_stream = Mock()
+    plan, args, run = _fragment()
+    full = manager.prefill[row.BSND_KEY]
+    compact = manager.prefill[row.LAST_ROW_KEY]
+    compact.last_row = plan
+    tnd = replace(full, layout="TND")
+    seen = []
+
+    def forward(*inputs: Any, **kwargs: Any) -> Any:
+        if inputs[0] is compact.ids:
+            for _ in range(28):
+                plan.note_attention(args[0])
+        seen.append((use_offline_prefill.get(), run(*args)[1]))
+        return args[0]
+
+    runner._forward_hidden = forward
+    with patch.object(torch, "npu", create=True) as npu:
+        npu.stream.return_value = npu.graph.return_value = nullcontext()
+        for entry in (compact, tnd, full):
+            type(manager)._capture(manager, entry, None)
+    assert seen == [(False, 1)] * 3 + [(True, 1024)] * 3 + [(False, 1024)] * 3
+    assert not use_offline_prefill.get() and run(*args)[1] == 1024
+
+
+def test_runner_selects_only_unmarked_outputs(manager: Any) -> None:
+    from vllm_ascend_native.graph import SelectedRows
+
+    small = torch.ones(1, 7)
+    manager.replay = Mock(return_value=SelectedRows(small))
+    with patch("vllm.config.set_current_vllm_config", return_value=nullcontext()):
+        assert manager.runner._forward(*_forward_args(8), logits_projection=lambda x: x) is small
+        # Even a familiar one-row shape cannot signal that the graph selected it.
+        manager.replay.return_value = torch.zeros(1, 2048)
+        with pytest.raises((IndexError, RuntimeError)):
+            manager.runner._forward(*_forward_args(1024), logits_projection=lambda x: x)
+
+
+def _forward_args(n: int) -> tuple[Any, ...]:
+    ids, positions, metadata = _request(n)
+    return ids, positions, (n - 1,), metadata
 
 
 @pytest.mark.parametrize("reason", ["disabled", "missing", "unready", "user_kv", "full", "index"])  # type: ignore[misc]
@@ -302,3 +459,30 @@ def test_reload_requalifies_and_releases_graphs(manager: Any) -> None:
     full.graph.reset.assert_called_once()
     compact.graph.reset.assert_called_once()
     assert runner._weights_valid and not manager.prefill
+
+
+@pytest.mark.parametrize("rejected", [False, True])  # type: ignore[misc]
+def test_reload_preserves_unrelated_graphs(manager: Any, rejected: bool) -> None:
+    runner = manager.runner
+    if rejected:
+        # A rejected workload can have only TND captures, even with the
+        # same option as an engine that qualified the extra graph.
+        settings = replace(manager.settings, width=64, bsnd_specs="", bsnd_last_row=False)
+        manager = runner.graph_manager = type(manager)(runner, settings, manager.options)
+        manager._capture = Mock()
+        manager._capture_prefill("TND", 1024, 1)
+        original = manager.prefill["TND", 1024, 0]
+        original.graph = Mock()
+    else:
+        del manager.prefill[row.LAST_ROW_KEY]
+        original = manager.prefill[row.BSND_KEY]
+    assert manager.options["enable_bsnd_last_row"] and not manager.last_row_ready
+    runner.model = torch.nn.Linear(2, 2, bias=False)
+    runner.beam_execution = Mock(spec=["assert_drained", "refresh_projection_weights"])
+    runner.capture_startup_graphs = Mock()
+    with patch("vllm.model_executor.model_loader.reload.inplace.reload_weights"):
+        runner.reload_weights()
+    runner.capture_startup_graphs.assert_not_called()
+    original.graph.reset.assert_not_called()
+    assert list(manager.prefill.values()) == [original]
+    assert runner._weights_valid

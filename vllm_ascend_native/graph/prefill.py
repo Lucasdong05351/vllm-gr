@@ -85,7 +85,11 @@ class PrefillGraph:
         return (
             self.graph is not None
             and self.output is not None
-            and (self.layout != "BSND" or self.compact is not None or self.last_row is not None)
+            and (
+                self.layout != "BSND"
+                or self.compact is not None
+                or (self.last_row is not None and self.last_row.ready)
+            )
         )
 
     def fia(self, kwargs, output):
@@ -214,7 +218,8 @@ class PrefillGraphMixin:
             return
         self._capture_prefill(*BSND_KEY, last_row=plan)
         compact = self.prefill[LAST_ROW_KEY]
-        if not qualify_last_row(full, compact):
+        vocab = self.runner.vllm_config.model_config.get_vocab_size()
+        if not qualify_last_row(full, compact, vocab):
             self.runner.synchronize()
             assert compact.graph is not None
             compact.graph.reset()

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Optional exact-shape final projection for cold OneRec Prefill on Ascend 950."""
+"""Exact-shape final projection for cold Qwen3 Prefill on Ascend 950."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from ..runtime.soc import ASCEND_950_SOC
 
 BSND_KEY = ("BSND", 1024, 1)
 LAST_ROW_KEY = ("BSND_LAST", 1024, 1)
+_FINAL_TOKENS = (1, 2)
 # o_proj, post_attention_layernorm, gate_up_proj, down_proj, final norm.
 _WEIGHT_SHAPES = ((2048, 2048), (2048,), (12288, 2048), (2048, 6144), (2048,))
 _active: ContextVar[LastRowCapture | None] = ContextVar("ascend_bsnd_last_row", default=None)
@@ -28,6 +29,11 @@ class LastRowCapture:
     attention_ptr: int = 0
     narrowed: bool = False
     matched: bool = True
+    qualified: int = 0
+
+    @property
+    def ready(self) -> bool:
+        return self.qualified == len(_FINAL_TOKENS)
 
     @contextmanager
     def activate(self):
@@ -143,21 +149,42 @@ def exact_last_row(ids, positions, metadata, logits_indices):
     )
 
 
-def qualify_last_row(full, compact):
-    """Both graphs write the same scratch slots. Copy before shared-pool replay."""
+def qualify_last_row(full, compact, vocab_size):
+    """Use distinct, legal rows and require a fresh answer to a changed final ID."""
+    plan = compact.last_row
+    plan.qualified = 0
     if (
-        not compact.last_row.matched
-        or not compact.last_row.narrowed
-        or compact.last_row.attention_calls != 28
+        vocab_size <= max(_FINAL_TOKENS)
+        or not plan.matched
+        or not plan.narrowed
+        or plan.attention_calls != 28
         or not isinstance(compact.output, torch.Tensor)
         or compact.output.shape != (1, 2048)
         or compact.output.dtype != torch.bfloat16
     ):
         return False
-    full.graph.replay()
-    expected = full.output[-1:].to(device="cpu", copy=True).contiguous()
-    compact.graph.replay()
-    actual = compact.output.cpu().contiguous()
-    return bool(actual.isfinite().all()) and torch.equal(
-        expected.view(torch.int16), actual.view(torch.int16)
-    )
+    # Copy into the captured buffers, never replace them. Both graphs still
+    # use the private scratch slots set up at capture.
+    positions = torch.arange(full.ids.numel(), dtype=torch.long, device="cpu")
+    ids = positions % vocab_size
+    previous = None
+    for last in _FINAL_TOKENS:
+        ids[-1] = last
+        for entry in (full, compact):
+            entry.ids.copy_(ids)
+            entry.positions.copy_(positions)
+        full.graph.replay()
+        # The shared pool can be overwritten by the next replay.
+        expected = full.output[-1:].to(device="cpu", copy=True).view(torch.int16)
+        first = full.output[:1].to(device="cpu", copy=True).view(torch.int16)
+        if torch.equal(first, expected) or (
+            previous is not None and torch.equal(previous, expected)
+        ):
+            return False
+        compact.graph.replay()
+        actual = compact.output.cpu()
+        if not actual.isfinite().all() or not torch.equal(expected, actual.view(torch.int16)):
+            return False
+        plan.qualified += 1
+        previous = expected
+    return True

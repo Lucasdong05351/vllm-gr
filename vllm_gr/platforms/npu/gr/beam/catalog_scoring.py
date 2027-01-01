@@ -12,7 +12,7 @@ from vllm_ascend_native.ops.triton.candidate_topk import (
     _scale,
 )
 from vllm_ascend_native.runtime.soc import get_vector_core_count
-from vllm_gr.constraints.scoring import INVALID_LOGIT
+from vllm_gr.constraints.scoring import INVALID_LOGIT, window_log_softmax
 
 # Keep both the FP32 row and the stage ID map in local memory for tl.gather.
 MAX_WINDOW = 8192
@@ -55,11 +55,9 @@ def _local_prefixes(
     for i in tl.static_range(3):
         if i < STEP:
             token = tl.load(Prefixes + row * 3 + i, live, other=0)
-            # Use the same validity check for safe indexing and padding.
-            valid = (token >= 0) & (token < VOCAB)
-            safe = tl.where(valid, token, 0)
+            safe = tl.minimum(tl.maximum(token, 0), VOCAB - 1)
             mapped = tl.load((First if i == 0 else Second) + safe)
-            value = tl.where(valid, mapped, PAD)
+            value = tl.where((token >= 0) & (token < VOCAB), mapped, PAD)
         else:
             value = tl.full((BLOCK,), 0, tl.int32)
         tl.store(Output + row * 3 + i, value, live)
@@ -79,56 +77,6 @@ def local_prefixes(
         prefixes, *maps, result, rows, maps[0].numel(), padding, step, block
     )
     return result
-
-
-@triton.jit(do_not_specialize=["width"])
-def _center_compact_rows(
-    Values,
-    Maxima,
-    Temperatures,
-    Centered,
-    Divisors,
-    width,
-    ROW_STRIDE: tl.constexpr,
-    TEMP_STRIDE: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0)
-    col = tl.arange(0, BLOCK)
-    raw = tl.load(Values + row.to(tl.int64) * ROW_STRIDE + col, col < width, other=0.0)
-    peak = tl.load(Maxima + row)
-    temp = tl.load(Temperatures + row.to(tl.int64) * TEMP_STRIDE)
-    temp = tl.where(temp == 0.0, 1.0, temp)
-    shift = tl.where((peak == peak) & (tl.abs(peak) < float("inf")), peak, 0.0)
-    # Match center_and_scale: halve both operands before subtraction for T > 1.
-    factor = tl.where(temp > 1.0, 0.5, 1.0)
-    centered = raw * factor - shift * factor
-    tl.store(Centered + row.to(tl.int64) * width + col, centered, col < width)
-    tl.store(Divisors + row, temp * factor)
-
-
-def _compact_log_softmax(
-    window: torch.Tensor, temperatures: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    # Keep the native FP32 maximum, division and log_softmax so that reduction
-    # order and close parent scores are unchanged.
-    rows, width = window.shape
-    values = window.float()
-    maxima = values.amax(dim=1, keepdim=True)
-    centered = torch.empty((rows, width), dtype=torch.float32, device=window.device)
-    divisors = torch.empty_like(maxima)
-    _center_compact_rows[(rows,)](
-        values,
-        maxima,
-        temperatures,
-        centered,
-        divisors,
-        width,
-        values.stride(0),
-        0 if temperatures.numel() == 1 else temperatures.stride(0),
-        max(128, triton.next_power_of_2(width)),
-    )
-    return centered.div_(divisors).log_softmax(dim=1), maxima
 
 
 @triton.jit(do_not_specialize=["width", "k"])
@@ -167,7 +115,7 @@ def _gather_candidates(
     # Avoid an indirect read of the original logits on ordinary rows.
     if tl.max((score == -float("inf")).to(tl.int32), axis=0) != 0:
         raw = tl.load(Logits + row.to(tl.int64) * ROW_STRIDE + safe).to(tl.float32)
-        temp = tl.load(Temperatures + row.to(tl.int64) * TEMP_STRIDE)
+        temp = tl.load(Temperatures + row * TEMP_STRIDE)
         score = _restore_finite_scores(score, raw, peak, temp)
     score = tl.where(peak == -float("inf"), -float("inf"), score)
     in_window = (token >= 0) & (token < width)
@@ -183,12 +131,9 @@ def score_compact_candidates(
     stage_ids: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score validated xLLM outputs over the same unpadded window as the reference."""
-    # Both kernels read adjacent columns. Keep padded row strides without copying.
-    if window.stride(1) != 1:
-        window = window.contiguous()
     rows, k = token_ids.shape
     width = window.shape[1]
-    logprobs, maxima = _compact_log_softmax(window, temperatures)
+    logprobs, maxima = window_log_softmax(window, temperatures)
     scores = torch.empty_like(token_ids, dtype=torch.float32)
     tokens = torch.empty_like(token_ids)
     block_k = max(128, triton.next_power_of_2(k))
